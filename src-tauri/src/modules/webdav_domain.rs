@@ -17,6 +17,16 @@ pub fn host_from_url(url: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
+    // 本地加固：带 scheme 时使用与实际连接相同的 url 解析，避免
+    // `https://evil.com?@allowed.com/` 之类的解析差异绕过白名单。
+    if trimmed.contains("://") {
+        let parsed = url::Url::parse(trimmed).ok()?;
+        return match parsed.host()? {
+            url::Host::Domain(host) => Some(host.to_ascii_lowercase()),
+            url::Host::Ipv4(ip) => Some(ip.to_string()),
+            url::Host::Ipv6(ip) => Some(ip.to_string()),
+        };
+    }
     let without_scheme = trimmed
         .split("://")
         .nth(1)
@@ -75,5 +85,45 @@ pub fn validate_webdav_url(url: &str, allowlist_raw: &str) -> Result<(), String>
             "WebDAV 主机 {host} 不在允许域名列表中: {}",
             allowlist.join(", ")
         ))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hosts_and_allowlist() {
+        assert_eq!(
+            host_from_url("https://evil.com?@dav.example.com/").as_deref(),
+            Some("evil.com")
+        );
+        assert_eq!(
+            host_from_url("https://evil.com\\@dav.example.com/").as_deref(),
+            Some("evil.com")
+        );
+        assert_eq!(
+            host_from_url("https://dav.example.com:443/path").as_deref(),
+            Some("dav.example.com")
+        );
+        assert_eq!(
+            parse_allowed_domains(" Example.COM , foo.io "),
+            vec!["example.com".to_string(), "foo.io".to_string()]
+        );
+        assert!(host_allowed("dav.example.com", &["example.com".into()]));
+        assert!(!host_allowed("evil.com", &["example.com".into()]));
+        assert!(validate_webdav_url("https://a.example.com/x", "example.com").is_ok());
+        assert!(validate_webdav_url("https://evil.com/x", "example.com").is_err());
+        // Bare TLD-like tokens are dropped so they cannot over-match.
+        assert_eq!(
+            parse_allowed_domains("com, example.com"),
+            vec!["example.com".to_string()]
+        );
+        // After filtering bare `com`, allowlist is empty → allow all (same as unset).
+        assert!(host_allowed("evil.com", &parse_allowed_domains("com")));
+        // With a real entry, evil.com still rejected.
+        assert!(!host_allowed(
+            "evil.com",
+            &parse_allowed_domains("example.com")
+        ));
     }
 }
