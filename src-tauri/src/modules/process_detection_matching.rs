@@ -1,5 +1,179 @@
 // Process 模块：Running-process enumeration, PID matching and window focus resolution。
 // 通过 include! 保持原 modules::process 作用域和平台分支行为。
+#[cfg(test)]
+mod linux_antigravity_process_candidate_tests {
+    use super::{
+        extract_user_data_dir_from_tokens, is_linux_antigravity_process_candidate,
+        is_linux_antigravity_process_candidate_from_tokens,
+        linux_antigravity_external_runtime_matches_expected_launch, linux_proc_cmdline_args,
+    };
+
+    #[test]
+    fn exact_custom_executable_match_is_a_main_process_candidate() {
+        assert!(is_linux_antigravity_process_candidate(
+            "/opt/Custom AG/Antigravity.AppImage --reuse-window",
+            "/opt/custom ag/antigravity.appimage",
+            true,
+        ));
+    }
+
+    #[test]
+    fn exact_match_rejects_structured_helpers_but_not_path_words() {
+        assert!(!is_linux_antigravity_process_candidate(
+            "/opt/Custom AG/Antigravity.AppImage --type=renderer",
+            "/opt/custom ag/antigravity.appimage",
+            true,
+        ));
+        assert!(is_linux_antigravity_process_candidate(
+            "/opt/Antigravity Tools/antigravity-ide",
+            "/opt/antigravity tools/antigravity-ide",
+            true,
+        ));
+    }
+
+    #[test]
+    fn standard_signature_still_matches_without_expected_path_match() {
+        assert!(is_linux_antigravity_process_candidate(
+            "/opt/antigravity-ide/bin/antigravity-ide --reuse-window",
+            "/opt/antigravity-ide/bin/antigravity-ide",
+            false,
+        ));
+        assert!(!is_linux_antigravity_process_candidate(
+            "/opt/unrelated/app --reuse-window",
+            "/opt/unrelated/app",
+            false,
+        ));
+    }
+
+    #[test]
+    fn external_electron_runtime_matches_an_antigravity_app_argument() {
+        assert!(is_linux_antigravity_process_candidate(
+            "/usr/bin/electron --app=\"/opt/Antigravity IDE/resources/app.asar\" --reuse-window",
+            "/usr/bin/electron",
+            false,
+        ));
+    }
+
+    #[test]
+    fn external_electron_runtime_requires_the_configured_install_root() {
+        let args = linux_proc_cmdline_args(
+            b"/usr/bin/electron\0--app=/opt/Antigravity IDE/resources/app.asar\0--reuse-window\0",
+        );
+
+        assert!(linux_antigravity_external_runtime_matches_expected_launch(
+            &args,
+            "/opt/Antigravity IDE/bin/antigravity-ide",
+        ));
+        assert!(!linux_antigravity_external_runtime_matches_expected_launch(
+            &args,
+            "/opt/Other IDE/bin/antigravity-ide",
+        ));
+    }
+
+    #[test]
+    fn packaged_entry_script_matches_launcher_symlinked_into_the_app_dir() {
+        let root = std::env::temp_dir().join(format!("ag-entry-script-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let app = root.join("opt/antigravity-ide");
+        std::fs::create_dir_all(app.join("resources/app/extensions")).unwrap();
+        std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+        let launcher = root.join("usr/bin/antigravity-ide");
+        std::fs::write(&launcher, "#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink(&launcher, app.join("antigravity-ide")).unwrap();
+        let launcher = launcher.to_string_lossy().into_owned();
+        let app = app.to_string_lossy().into_owned();
+
+        let main = linux_proc_cmdline_args(
+            format!("/usr/lib/electron39/electron\0{app}/resources/app/antigravity-ide.js\0--reuse-window\0")
+                .as_bytes(),
+        );
+        assert!(linux_antigravity_external_runtime_matches_expected_launch(&main, &launcher));
+
+        let cli = linux_proc_cmdline_args(
+            format!("/usr/lib/electron39/electron\0{app}/resources/app/out/cli.js\0").as_bytes(),
+        );
+        assert!(!linux_antigravity_external_runtime_matches_expected_launch(&cli, &launcher));
+        let other = linux_proc_cmdline_args(
+            b"/usr/lib/electron39/electron\0/opt/other/resources/app/antigravity-ide.js\0",
+        );
+        assert!(!linux_antigravity_external_runtime_matches_expected_launch(&other, &launcher));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn language_server_processes_are_rejected_as_ide_candidates() {
+        let lsp_args = linux_proc_cmdline_args(
+            b"/opt/antigravity-ide/resources/app/extensions/antigravity/bin/language_server_linux_x64\0--enable_lsp\0",
+        );
+        assert!(!is_linux_antigravity_process_candidate_from_tokens(
+            &lsp_args,
+            "/opt/antigravity-ide/resources/app/extensions/antigravity/bin/language_server_linux_x64",
+            false,
+        ));
+    }
+
+    #[test]
+    fn proc_argv_preserves_spaces_in_runtime_and_profile_paths() {
+        let args = linux_proc_cmdline_args(
+            b"/usr/bin/electron\0--app=/opt/Antigravity IDE/resources/app.asar\0--user-data-dir=/work/profiles/managed profile\0",
+        );
+
+        assert!(is_linux_antigravity_process_candidate_from_tokens(
+            &args,
+            "/usr/bin/electron",
+            false,
+        ));
+        assert_eq!(
+            extract_user_data_dir_from_tokens(&args).as_deref(),
+            Some("/work/profiles/managed profile")
+        );
+    }
+
+    #[test]
+    fn persisted_pid_candidate_rejects_unrelated_runtime_without_launcher_signature() {
+        assert!(!is_linux_antigravity_process_candidate(
+            "/usr/bin/sleep --user-data-dir=/work/profiles/managed 60",
+            "/usr/bin/sleep",
+            false,
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standalone_proc_scan_keeps_default_and_custom_profile_main_processes() {
+        use super::{collect_antigravity_process_entries_from_proc, select_main_pids_by_target_dirs};
+        use std::{collections::HashSet, fs, os::unix::fs::symlink};
+
+        let proc_root = tempfile::tempdir().unwrap();
+        let standalone = "/opt/Antigravity/antigravity";
+        let profile = "/work/profiles/custom profile";
+        let default = "/home/test/.config/antigravity";
+
+        for (pid, executable, args) in [
+            (101, standalone, ""),
+            (102, standalone, "--user-data-dir\0/work/profiles/custom profile\0"),
+            (103, standalone, "--type=renderer\0"),
+            (104, "/opt/Antigravity IDE/antigravity-ide", ""),
+        ] {
+            let entry = proc_root.path().join(pid.to_string());
+            fs::create_dir(&entry).unwrap();
+            symlink(executable, entry.join("exe")).unwrap();
+            fs::write(entry.join("cmdline"), format!("{executable}\0{args}")).unwrap();
+        }
+
+        let mut entries = collect_antigravity_process_entries_from_proc(proc_root.path(), standalone);
+        entries.sort_unstable_by_key(|(pid, _)| *pid);
+        assert_eq!(entries, [(101, None), (102, Some(profile.to_string()))]);
+        assert_eq!(
+            select_main_pids_by_target_dirs(&entries, &HashSet::from([default.into()]), Some(default)),
+            [101]
+        );
+        assert_eq!(
+            select_main_pids_by_target_dirs(&entries, &HashSet::from([profile.into()]), Some(default)),
+            [102]
+        );
+    }
+}
 
 #[cfg(not(target_os = "macos"))]
 fn is_antigravity_main_process(
@@ -3857,9 +4031,9 @@ where
                 log_prefix,
                 summarize_pid_list_for_log(&remaining_pids)
             ));
-            if let Err(err) = close_targets(&remaining_pids, 6) {
+            if let Err(err) = force_close_pids(&remaining_pids, 6) {
                 crate::modules::logger::log_warn(&format!(
-                    "[{}] retry close_pids returned error: {}",
+                    "[{}] retry force_close_pids returned error: {}",
                     log_prefix, err
                 ));
             }

@@ -1,5 +1,457 @@
 // Process 模块：Application path resolution, platform signatures and persisted path guards。
 // 通过 include! 保持原 modules::process 作用域和平台分支行为。
+#[cfg(test)]
+mod app_path_config_guard_tests {
+    use super::{app_path_matches_snapshot, normalize_windows_user_facing_path};
+
+    #[test]
+    fn detected_path_only_replaces_the_snapshot_it_was_detected_for() {
+        assert!(app_path_matches_snapshot("", ""));
+        assert!(app_path_matches_snapshot(" /old/path ", "/old/path"));
+        assert!(!app_path_matches_snapshot("/manual/path", ""));
+        assert!(!app_path_matches_snapshot("/new/path", "/old/path"));
+    }
+
+    #[test]
+    fn strips_windows_extended_path_prefix_for_user_facing_paths() {
+        assert_eq!(
+            normalize_windows_user_facing_path(r"\\?\C:\Program Files\WindowsApps\ChatGPT.exe"),
+            r"C:\Program Files\WindowsApps\ChatGPT.exe"
+        );
+        assert_eq!(
+            normalize_windows_user_facing_path(r"\\?\UNC\server\share\app.exe"),
+            r"\\server\share\app.exe"
+        );
+        assert_eq!(
+            normalize_windows_user_facing_path(r"C:\Apps\Codex\ChatGPT.exe"),
+            r"C:\Apps\Codex\ChatGPT.exe"
+        );
+        assert_eq!(
+            normalize_windows_user_facing_path(r#"  "\\?\D:\Codex\ChatGPT.exe"  "#),
+            r"D:\Codex\ChatGPT.exe"
+        );
+        assert_eq!(normalize_windows_user_facing_path("   "), "");
+    }
+}
+
+#[cfg(test)]
+mod linux_antigravity_path_tests {
+    use super::{
+        antigravity_executable_paths_match, antigravity_install_root_from_path,
+        first_linux_antigravity_executable, is_linux_antigravity_process_candidate,
+        linux_antigravity_discovery_paths, normalize_path_for_compare,
+        persisted_linux_antigravity_identity_matches, resolve_linux_antigravity_exec_path,
+    };
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+
+    struct PathTestDir(PathBuf);
+
+    impl PathTestDir {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "cockpit-tools-linux-antigravity-{}-{}",
+                std::process::id(),
+                name
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create path test directory");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for PathTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_executable(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create executable parent");
+        }
+        std::fs::write(path, b"launcher").expect("write executable");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+                .expect("mark test file executable");
+        }
+    }
+
+    #[test]
+    fn install_root_resolves_root_antigravity_executable() {
+        let install = PathTestDir::new("root-layout");
+        let executable = install.path().join("antigravity-ide");
+        write_executable(&executable);
+
+        assert_eq!(
+            resolve_linux_antigravity_exec_path(install.path()).expect("resolve root layout"),
+            executable
+        );
+    }
+
+    #[test]
+    fn install_root_resolves_bin_antigravity_launcher() {
+        let install = PathTestDir::new("bin-layout");
+        let executable = install.path().join("bin").join("antigravity-ide");
+        write_executable(&executable);
+
+        assert_eq!(
+            resolve_linux_antigravity_exec_path(install.path()).expect("resolve bin layout"),
+            executable
+        );
+    }
+
+    #[test]
+    fn install_root_prefers_root_launcher_when_both_layouts_exist() {
+        let install = PathTestDir::new("both-layouts-space-含");
+        let root_executable = install.path().join("antigravity-ide");
+        let bin_executable = install.path().join("bin").join("antigravity-ide");
+        write_executable(&root_executable);
+        write_executable(&bin_executable);
+
+        assert_eq!(
+            resolve_linux_antigravity_exec_path(install.path()).expect("resolve root launcher"),
+            root_executable
+        );
+    }
+
+    #[test]
+    fn bin_directory_resolves_to_install_root() {
+        let install = PathTestDir::new("bin-directory");
+        let bin = install.path().join("bin");
+        write_executable(&bin.join("antigravity-ide"));
+
+        assert_eq!(
+            antigravity_install_root_from_path(&bin).expect("resolve bin directory root"),
+            install.path().to_path_buf()
+        );
+    }
+
+    #[test]
+    fn configured_executable_file_is_preserved() {
+        let install = PathTestDir::new("custom-file");
+        let executable = install.path().join("custom-antigravity-launcher");
+        write_executable(&executable);
+
+        assert_eq!(
+            resolve_linux_antigravity_exec_path(&executable).expect("keep configured executable"),
+            executable
+        );
+    }
+
+    #[test]
+    fn extension_and_language_server_binaries_are_rejected() {
+        let install = PathTestDir::new("lsp-extension-reject");
+        let lsp = install
+            .path()
+            .join("resources/app/extensions/antigravity/bin/language_server_linux_x64");
+        write_executable(&lsp);
+        assert!(resolve_linux_antigravity_exec_path(&lsp).is_err());
+
+        let cli = install.path().join("resources/app/out/cli.js");
+        write_executable(&cli);
+        assert!(resolve_linux_antigravity_exec_path(&cli).is_err());
+    }
+
+    #[test]
+    fn directory_without_supported_executable_is_rejected() {
+        let install = PathTestDir::new("empty-layout");
+
+        let error = resolve_linux_antigravity_exec_path(install.path())
+            .expect_err("reject directory without a launcher");
+
+        assert!(error.contains("antigravity-ide"));
+        assert!(error.contains("bin"));
+    }
+
+    #[test]
+    fn missing_path_is_rejected_without_falling_back_to_current_directory() {
+        let install = PathTestDir::new("missing-path");
+        let missing = install.path().join("does-not-exist");
+
+        let error = resolve_linux_antigravity_exec_path(&missing)
+            .expect_err("reject missing launcher path");
+
+        assert!(error.contains("does not exist"));
+    }
+
+    #[test]
+    fn discovery_skips_invalid_candidate_before_valid_executable() {
+        let install = PathTestDir::new("candidate-fallback");
+        let invalid = install.path().join("invalid-directory");
+        let executable = install.path().join("valid launcher");
+        std::fs::create_dir_all(&invalid).expect("create invalid candidate directory");
+        write_executable(&executable);
+
+        assert_eq!(
+            first_linux_antigravity_executable([invalid, executable.clone()]),
+            Some(executable)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_executable_linux_launcher_is_rejected() {
+        let install = PathTestDir::new("non-executable");
+        let executable = install.path().join("antigravity-ide");
+        std::fs::write(&executable, b"launcher").expect("write non-executable launcher");
+
+        let error = resolve_linux_antigravity_exec_path(&executable)
+            .expect_err("reject launcher without an executable bit");
+
+        assert!(error.contains("not executable"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_executable_root_launcher_falls_back_to_executable_bin_launcher() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let install = PathTestDir::new("non-executable-root-fallback");
+        let root_executable = install.path().join("antigravity-ide");
+        let bin_executable = install.path().join("bin").join("antigravity-ide");
+        std::fs::write(&root_executable, b"launcher").expect("write root launcher");
+        std::fs::set_permissions(&root_executable, std::fs::Permissions::from_mode(0o644))
+            .expect("remove root launcher execute bits");
+        write_executable(&bin_executable);
+
+        assert_eq!(
+            resolve_linux_antigravity_exec_path(install.path())
+                .expect("fall back to executable bin launcher"),
+            bin_executable
+        );
+    }
+
+    #[test]
+    fn discovery_includes_user_local_share_install_root() {
+        let home = Path::new("/home/cockpit-test");
+
+        let candidates = linux_antigravity_discovery_paths(Some(home), None);
+
+        assert!(candidates.contains(&home.join(".local/share/antigravity-ide")));
+    }
+
+    #[test]
+    fn discovery_appends_path_entries_once_and_skips_empty_entries() {
+        let first = PathTestDir::new("path-first");
+        let second = PathTestDir::new("path-second");
+        let path_env = std::env::join_paths([
+            first.path().as_os_str(),
+            second.path().as_os_str(),
+            first.path().as_os_str(),
+            Path::new("").as_os_str(),
+        ])
+        .expect("build test PATH");
+
+        let candidates = linux_antigravity_discovery_paths(
+            Some(Path::new("/home/cockpit-test")),
+            Some(path_env.as_os_str()),
+        );
+        let first_candidate = first.path().join("antigravity-ide");
+        let second_candidate = second.path().join("antigravity-ide");
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|candidate| **candidate == first_candidate)
+                .count(),
+            1
+        );
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|candidate| **candidate == second_candidate)
+                .count(),
+            1
+        );
+        assert!(candidates
+            .iter()
+            .all(|candidate| candidate != Path::new("antigravity-ide")));
+        assert!(
+            candidates
+                .iter()
+                .position(|candidate| *candidate == first_candidate)
+                .expect("first PATH candidate")
+                < candidates
+                    .iter()
+                    .position(|candidate| *candidate == second_candidate)
+                    .expect("second PATH candidate")
+        );
+    }
+
+    #[test]
+    fn legacy_linux_layout_uses_the_shared_antigravity_resolver() {
+        let install = PathTestDir::new("legacy-layout");
+        let executable = install.path().join("bin").join("antigravity-ide");
+        write_executable(&executable);
+
+        assert_eq!(
+            resolve_linux_antigravity_exec_path(install.path())
+                .expect("resolve legacy Linux layout"),
+            executable
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_symlink_to_executable_is_preserved() {
+        let install = PathTestDir::new("relative-link-space-含");
+        let target = install.path().join("real launcher");
+        let link = install.path().join("launcher-link");
+        write_executable(&target);
+        std::os::unix::fs::symlink(target.file_name().expect("target name"), &link)
+            .expect("create relative executable symlink");
+
+        assert_eq!(
+            resolve_linux_antigravity_exec_path(&link).expect("resolve symlink launcher"),
+            link
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broken_symlink_is_rejected() {
+        let install = PathTestDir::new("broken-link");
+        let link = install.path().join("broken-launcher");
+        std::os::unix::fs::symlink("missing-launcher", &link)
+            .expect("create broken launcher symlink");
+
+        let error =
+            resolve_linux_antigravity_exec_path(&link).expect_err("reject broken launcher symlink");
+
+        assert!(error.contains("does not exist"));
+    }
+
+    #[test]
+    fn root_and_bin_launchers_match_only_within_the_same_install_root() {
+        assert!(antigravity_executable_paths_match(
+            "/opt/Antigravity Install/bin/antigravity-ide",
+            "/opt/Antigravity Install/antigravity-ide",
+        ));
+        assert!(antigravity_executable_paths_match(
+            "/opt/Antigravity Install/antigravity-ide",
+            "/opt/Antigravity Install/bin/antigravity-ide",
+        ));
+        assert!(!antigravity_executable_paths_match(
+            "/opt/Antigravity Install/bin/antigravity-ide",
+            "/opt/Other Install/antigravity-ide",
+        ));
+        assert!(!antigravity_executable_paths_match(
+            "/opt/Antigravity Install/bin/antigravity-ide",
+            "/opt/Antigravity Install/electron",
+        ));
+    }
+
+    #[test]
+    fn persisted_external_runtime_requires_a_managed_user_data_dir() {
+        let allowed = HashSet::from([normalize_path_for_compare("/work/profiles/managed")]);
+
+        assert!(persisted_linux_antigravity_identity_matches(
+            "/work/install/bin/antigravity-ide",
+            "/work/runtime/real-electron",
+            Some("/work/profiles/managed"),
+            &allowed,
+            false,
+        ));
+        assert!(!persisted_linux_antigravity_identity_matches(
+            "/work/install/bin/antigravity-ide",
+            "/work/runtime/real-electron",
+            None,
+            &allowed,
+            false,
+        ));
+        assert!(!persisted_linux_antigravity_identity_matches(
+            "/work/install/bin/antigravity-ide",
+            "/work/runtime/real-electron",
+            Some("/work/profiles/unrelated"),
+            &allowed,
+            false,
+        ));
+        assert!(persisted_linux_antigravity_identity_matches(
+            "/work/install/bin/antigravity-ide",
+            "/work/install/antigravity-ide",
+            None,
+            &allowed,
+            false,
+        ));
+        assert!(persisted_linux_antigravity_identity_matches(
+            "/work/install/bin/antigravity-ide",
+            "/work/runtime/real-electron",
+            None,
+            &allowed,
+            true,
+        ));
+    }
+
+    #[test]
+    fn exact_configured_executable_wins_over_ordinary_path_words() {
+        for word in [
+            "tools",
+            "audio",
+            "plugin-build",
+            "renderer-cache",
+            "gpu-work",
+            "utility-apps",
+            "sandbox-data",
+        ] {
+            let path = format!("/opt/{word}/Antigravity.AppImage");
+            assert!(is_linux_antigravity_process_candidate(
+                &format!("{path} --reuse-window"),
+                &path.to_ascii_lowercase(),
+                true,
+            ));
+        }
+    }
+
+    #[test]
+    fn structured_chromium_helper_arguments_are_still_rejected() {
+        for args in [
+            "--type=renderer",
+            "--type utility",
+            "--utility-sub-type=network.mojom.NetworkService",
+            "--node-ipc",
+            "--clientProcessId=42",
+        ] {
+            assert!(
+                !is_linux_antigravity_process_candidate(
+                    &format!("/opt/Custom/Antigravity.AppImage {args}"),
+                    "/opt/custom/antigravity.appimage",
+                    true,
+                ),
+                "helper argument was admitted: {args}"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod canonical_path_comparison_tests {
+    use super::normalize_path_for_compare;
+
+    #[test]
+    fn canonicalized_symlink_and_target_paths_compare_equal() {
+        let root =
+            std::env::temp_dir().join(format!("cockpit-tools-path-compare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create comparison test directory");
+        let target = root.join("antigravity-ide");
+        let link = root.join("antigravity-link");
+        std::fs::write(&target, b"launcher").expect("write comparison target");
+        std::os::unix::fs::symlink(&target, &link).expect("create comparison symlink");
+
+        assert_eq!(
+            normalize_path_for_compare(&target.to_string_lossy()),
+            normalize_path_for_compare(&link.to_string_lossy())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
 
 #[cfg(target_os = "macos")]
 pub(crate) fn antigravity_macos_bundle_target(
@@ -249,13 +701,29 @@ fn find_antigravity_process_exe() -> Option<std::path::PathBuf> {
                 || name.contains("utility")
                 || name.contains("audio")
                 || name.contains("sandbox")
+                || name.contains("language_server")
+                || exe_path.contains("language_server")
+                || exe_path.contains("/extensions/")
                 || exe_path.contains("crashpad");
 
             #[cfg(target_os = "windows")]
             let is_antigravity = is_windows_antigravity_ide_main_executable(&name, &exe_path);
             #[cfg(target_os = "linux")]
-            let is_antigravity = (name.contains("antigravity-ide")
-                || exe_path.contains("/antigravity-ide"))
+            if !is_helper && args_str.contains("resources/app/antigravity-ide.js") {
+                if let Some(launcher) = first_linux_antigravity_executable(
+                    linux_antigravity_discovery_paths(
+                        dirs::home_dir().as_deref(),
+                        std::env::var_os("PATH").as_deref(),
+                    ),
+                ) {
+                    return Some(launcher);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            let is_antigravity = (name == "antigravity-ide"
+                || name == "antigravity"
+                || exe_path.ends_with("/antigravity-ide")
+                || exe_path.ends_with("/antigravity"))
                 && !name.contains("tools")
                 && !exe_path.contains("tools");
 
@@ -515,6 +983,17 @@ fn is_linux_executable_file(path: &Path) -> bool {
 #[cfg(target_os = "linux")]
 fn resolve_linux_antigravity_exec_path(path: &Path) -> Result<std::path::PathBuf, String> {
     if path.is_file() {
+        let path_str = path.to_string_lossy();
+        if path_str.contains("/extensions/")
+            || path_str.contains("language_server")
+            || path_str.ends_with("/out/cli.js")
+            || path_str.ends_with("/cli.js")
+        {
+            return Err(format!(
+                "Linux Antigravity path points to an extension or CLI helper, not the IDE launcher: {}",
+                path.display()
+            ));
+        }
         if is_linux_executable_file(path) {
             return Ok(path.to_path_buf());
         }
@@ -3406,7 +3885,59 @@ fn linux_antigravity_launcher_signature_from_tokens(
     false
 }
 
-#[cfg(target_os = "linux")]
+/// True for `<app_root>/resources/app/<entry>.js` where `app_root` is the configured install
+/// root, or contains an `antigravity-ide` launcher that resolves to the configured launcher
+/// (the packaged layout symlinks /opt/antigravity-ide/antigravity-ide to /usr/bin/antigravity-ide).
+/// Only a script sitting directly in resources/app qualifies, so extension binaries and the
+/// short-lived out/cli.js wrapper are not mistaken for the main process.
+#[cfg(any(target_os = "linux", test))]
+fn linux_antigravity_entry_script_belongs_to_launch(
+    token: &str,
+    expected_launch: &str,
+    expected_root: &str,
+) -> bool {
+    let script = Path::new(token);
+    if script.extension().map_or(true, |ext| !ext.eq_ignore_ascii_case("js")) {
+        return false;
+    }
+    let Some(app_dir) = script.parent() else {
+        return false;
+    };
+    let Some(resources_dir) = app_dir.parent() else {
+        return false;
+    };
+    if !app_dir.file_name().is_some_and(|name| name.eq_ignore_ascii_case("app"))
+        || !resources_dir
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("resources"))
+    {
+        return false;
+    }
+    let Some(app_root) = resources_dir.parent() else {
+        return false;
+    };
+    if normalize_path_for_compare(&app_root.to_string_lossy()) == expected_root {
+        return true;
+    }
+    let Ok(expected_real) = std::fs::canonicalize(expected_launch) else {
+        return false;
+    };
+    if ["antigravity-ide", "bin/antigravity-ide"]
+        .iter()
+        .filter_map(|relative| std::fs::canonicalize(app_root.join(relative)).ok())
+        .any(|launcher| launcher == expected_real)
+    {
+        return true;
+    }
+    if let Ok(expected_contents) = std::fs::read_to_string(&expected_real) {
+        if expected_contents.contains(&app_root.to_string_lossy().as_ref()) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn linux_antigravity_external_runtime_matches_expected_launch(
     tokens: &[String],
     expected_launch: &str,
@@ -3423,6 +3954,14 @@ fn linux_antigravity_external_runtime_matches_expected_launch(
     let expected_root = normalize_path_for_compare(&expected_root.to_string_lossy());
     if expected_root.is_empty() {
         return false;
+    }
+
+    // Distro packages (e.g. Arch's antigravity-ide) start the system Electron with the
+    // app's entry script instead of --app: `electron /opt/antigravity-ide/resources/app/antigravity-ide.js`.
+    if tokens.iter().any(|token| {
+        linux_antigravity_entry_script_belongs_to_launch(token, &expected_launch, &expected_root)
+    }) {
+        return true;
     }
 
     let mut index = 0;
@@ -3466,6 +4005,17 @@ fn is_linux_antigravity_process_candidate_from_tokens(
     exe_path_lower: &str,
     expected_executable_match: bool,
 ) -> bool {
+    if exe_path_lower.contains("language_server")
+        || exe_path_lower.contains("/extensions/")
+        || tokens.iter().any(|token| {
+            let lower = token.to_ascii_lowercase();
+            lower.contains("language_server")
+                || lower.contains("/resources/app/extensions/")
+                || lower.contains("\\resources\\app\\extensions\\")
+        })
+    {
+        return false;
+    }
     if !expected_executable_match
         && !linux_antigravity_launcher_signature_from_tokens(tokens, exe_path_lower)
     {
