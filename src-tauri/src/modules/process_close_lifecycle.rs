@@ -115,6 +115,190 @@ pub fn close_antigravity_legacy_instances(
     )
 }
 
+/// Linux 独立版 Antigravity 的后台进程（language_server / webm_encoder）不随主窗口退出，
+/// 且持有旧账号凭据；切换账号时需在主窗口关闭后一并结束。绝不匹配 Antigravity IDE。
+#[cfg(any(target_os = "linux", test))]
+fn is_linux_antigravity_legacy_background_process_from_tokens(
+    tokens: &[String],
+    exe_path_lower: &str,
+) -> bool {
+    let program_lower = if exe_path_lower.is_empty() {
+        match tokens.first() {
+            Some(first) => first.to_ascii_lowercase(),
+            None => return false,
+        }
+    } else {
+        exe_path_lower.to_string()
+    };
+    let is_ide =
+        |value: &str| value.contains("antigravity-ide") || value.contains("antigravity ide");
+    if is_ide(&program_lower)
+        || tokens
+            .iter()
+            .any(|token| is_ide(&token.to_ascii_lowercase()))
+    {
+        return false;
+    }
+    let file_name = program_lower.rsplit('/').next().unwrap_or_default();
+    let is_background_binary = file_name == "language_server"
+        || file_name.starts_with("language_server_")
+        || file_name == "webm_encoder";
+    is_background_binary
+        && program_lower.contains("antigravity")
+        && program_lower.contains("/resources/bin/")
+}
+
+/// 结束独立版 Antigravity 残留的后台进程（仅 Linux；其他平台无操作）。
+pub fn close_antigravity_legacy_background_processes(timeout_secs: u64) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let current_uid = unsafe { libc::getuid() };
+        let mut pids = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                    continue;
+                };
+                if pid == std::process::id() {
+                    continue;
+                }
+                if !entry.metadata().is_ok_and(|meta| meta.uid() == current_uid) {
+                    continue;
+                }
+                let Ok(cmdline) = std::fs::read(format!("/proc/{}/cmdline", pid)) else {
+                    continue;
+                };
+                let args = linux_proc_cmdline_args(&cmdline);
+                let exe_path_lower = std::fs::read_link(format!("/proc/{}/exe", pid))
+                    .map(|path| path.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if is_linux_antigravity_legacy_background_process_from_tokens(
+                    &args,
+                    &exe_path_lower,
+                ) {
+                    pids.push(pid);
+                }
+            }
+        }
+        if pids.is_empty() {
+            return Ok(());
+        }
+
+        crate::modules::logger::log_info(&format!(
+            "[AG Legacy Close] 结束残留后台进程: {:?}",
+            pids
+        ));
+        for pid in &pids {
+            let _ = send_close_signal(*pid);
+        }
+        if wait_pids_exit(&pids, timeout_secs) {
+            return Ok(());
+        }
+        let survivors: Vec<u32> = pids
+            .iter()
+            .copied()
+            .filter(|pid| is_pid_running(*pid))
+            .collect();
+        for pid in &survivors {
+            let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
+        }
+        if wait_pids_exit(&survivors, 2) {
+            return Ok(());
+        }
+        return Err(format!(
+            "无法结束 Antigravity 后台进程 {:?}，请手动关闭后重试",
+            survivors
+        ));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = timeout_secs;
+        Ok(())
+    }
+}
+
+/// 解析 Chromium SingletonLock 链接目标 `<hostname>-<pid>`。
+#[cfg(any(unix, test))]
+fn parse_chromium_singleton_lock_target(target: &str) -> Option<(&str, u32)> {
+    let (host, pid) = target.rsplit_once('-')?;
+    let pid = pid.parse::<u32>().ok().filter(|pid| *pid != 0)?;
+    Some((host, pid))
+}
+
+#[cfg(unix)]
+fn current_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    let result = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+    if result != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|byte| *byte == 0).unwrap_or(buf.len());
+    Some(String::from_utf8_lossy(&buf[..len]).into_owned())
+}
+
+#[cfg(unix)]
+fn singleton_lock_owner_is_antigravity(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // 防止 PID 复用：仅当进程命令行确实属于独立版 Antigravity 时才视为占用
+        let Ok(cmdline) = std::fs::read(format!("/proc/{}/cmdline", pid)) else {
+            return false;
+        };
+        let joined = linux_proc_cmdline_args(&cmdline)
+            .join(" ")
+            .to_ascii_lowercase();
+        joined.contains("antigravity")
+            && !joined.contains("antigravity-ide")
+            && !joined.contains("antigravity ide")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// 启动前清理 Antigravity 默认目录的 Chromium 单例锁。
+/// 仅当锁的持有进程已退出时才删除；若持有进程仍在运行（说明关闭阶段未识别到它），
+/// 返回错误而不是删除锁，避免两个实例共用同一 profile、旧窗口继续使用旧账号。
+pub fn clear_stale_antigravity_singleton_lock(user_data_dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let lock_path = user_data_dir.join("SingletonLock");
+        if let Ok(target) = std::fs::read_link(&lock_path) {
+            let target = target.to_string_lossy().to_string();
+            if let Some((host, pid)) = parse_chromium_singleton_lock_target(&target) {
+                if current_hostname().is_some_and(|current| current != host) {
+                    crate::modules::logger::log_warn(&format!(
+                        "[AG Legacy] SingletonLock 属于其他主机 ({})，保留锁文件",
+                        host
+                    ));
+                    return Ok(());
+                }
+                if is_pid_running(pid) && singleton_lock_owner_is_antigravity(pid) {
+                    return Err(format!(
+                        "Antigravity 仍在运行 (pid {})，无法切换账号，请手动关闭后重试",
+                        pid
+                    ));
+                }
+            }
+        }
+        for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+            let _ = std::fs::remove_file(user_data_dir.join(name));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = user_data_dir;
+        Ok(())
+    }
+}
+
 fn close_user_data_dir_scoped_instances(
     log_prefix: &str,
     process_display_name: &str,
@@ -1704,7 +1888,6 @@ fn start_antigravity_legacy_process(
             cmd.arg("--user-data-dir");
             cmd.arg(user_data_dir.trim());
         }
-        cmd.arg("--reuse-window");
         for arg in extra_args {
             if !arg.trim().is_empty() {
                 cmd.arg(arg);
@@ -2980,4 +3163,184 @@ fn build_windows_codex_instance_command(
         cmd.arg(arg);
     }
     cmd
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_antigravity_legacy_probe_tests {
+    use super::*;
+
+    #[test]
+    fn collect_antigravity_legacy_process_entries_distinguishes_instances() {
+        let entries = collect_antigravity_legacy_process_entries();
+        // None of the collected entries should belong to Antigravity IDE
+        for (pid, _) in &entries {
+            if let Ok(cmdline) = std::fs::read(format!("/proc/{}/cmdline", pid)) {
+                let args = linux_proc_cmdline_args(&cmdline);
+                let full = args.join(" ").to_ascii_lowercase();
+                assert!(
+                    !full.contains("antigravity-ide") && !full.contains("antigravity ide"),
+                    "Collected PID {} belongs to Antigravity IDE: {}",
+                    pid,
+                    full
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod antigravity_legacy_switch_cleanup_tests {
+    use super::*;
+
+    fn tokens(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn background_process_matches_standalone_language_server_and_encoder() {
+        assert!(is_linux_antigravity_legacy_background_process_from_tokens(
+            &tokens(&[
+                "/opt/antigravity/resources/bin/language_server",
+                "--standalone",
+            ]),
+            "/opt/antigravity/resources/bin/language_server",
+        ));
+        assert!(is_linux_antigravity_legacy_background_process_from_tokens(
+            &tokens(&["/opt/antigravity/resources/bin/webm_encoder"]),
+            "",
+        ));
+    }
+
+    #[test]
+    fn background_process_rejects_ide_and_unrelated_processes() {
+        assert!(!is_linux_antigravity_legacy_background_process_from_tokens(
+            &tokens(&[
+                "/opt/antigravity-ide/resources/app/extensions/antigravity/bin/language_server_linux_x64",
+                "--enable_lsp",
+            ]),
+            "/opt/antigravity-ide/resources/app/extensions/antigravity/bin/language_server_linux_x64",
+        ));
+        assert!(!is_linux_antigravity_legacy_background_process_from_tokens(
+            &tokens(&[
+                "/usr/lib/electron41/electron",
+                "/opt/antigravity/antigravity.js"
+            ]),
+            "/usr/lib/electron41/electron",
+        ));
+        assert!(!is_linux_antigravity_legacy_background_process_from_tokens(
+            &tokens(&["less", "/opt/antigravity/resources/bin/language_server"]),
+            "/usr/bin/less",
+        ));
+    }
+
+    #[test]
+    fn singleton_lock_target_parsing() {
+        assert_eq!(
+            parse_chromium_singleton_lock_target("My-Host-Name-2392965"),
+            Some(("My-Host-Name", 2392965))
+        );
+        assert_eq!(parse_chromium_singleton_lock_target("host-abc"), None);
+        assert_eq!(parse_chromium_singleton_lock_target("host-0"), None);
+        assert_eq!(parse_chromium_singleton_lock_target("nohyphen"), None);
+    }
+
+    #[cfg(unix)]
+    struct LockDir(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl LockDir {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "cockpit-ag-lock-{}-{}",
+                name,
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create lock dir");
+            Self(path)
+        }
+
+        fn write_lock(&self, target: &str) {
+            std::os::unix::fs::symlink(target, self.0.join("SingletonLock")).expect("lock");
+            std::os::unix::fs::symlink("/tmp/x/SingletonCookie", self.0.join("SingletonCookie"))
+                .expect("cookie");
+        }
+
+        fn has(&self, name: &str) -> bool {
+            std::fs::symlink_metadata(self.0.join(name)).is_ok()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for LockDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_singleton_lock_is_removed() {
+        let dir = LockDir::new("stale");
+        let host = current_hostname().expect("hostname");
+        // PID above the Linux pid_max ceiling, never running
+        dir.write_lock(&format!("{}-{}", host, 4_194_305));
+        clear_stale_antigravity_singleton_lock(&dir.0).expect("clear stale lock");
+        assert!(!dir.has("SingletonLock"));
+        assert!(!dir.has("SingletonCookie"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn singleton_lock_held_by_reused_unrelated_pid_is_treated_as_stale() {
+        let dir = LockDir::new("reused");
+        let host = current_hostname().expect("hostname");
+        // A live process that is not Antigravity (the test runner itself may carry
+        // an "antigravity" filter argument, so use a dedicated child)
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        dir.write_lock(&format!("{}-{}", host, child.id()));
+        let result = clear_stale_antigravity_singleton_lock(&dir.0);
+        let _ = child.kill();
+        let _ = child.wait();
+        result.expect("clear reused-pid lock");
+        assert!(!dir.has("SingletonLock"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn singleton_lock_held_by_live_antigravity_blocks_switch() {
+        let dir = LockDir::new("live");
+        let host = current_hostname().expect("hostname");
+        let mut child = std::process::Command::new("bash")
+            .args(["-c", "exec -a /opt/antigravity/antigravity sleep 30"])
+            .spawn()
+            .expect("spawn fake antigravity");
+        // Wait for exec so /proc/<pid>/cmdline shows the renamed argv[0]
+        for _ in 0..50 {
+            let cmdline =
+                std::fs::read(format!("/proc/{}/cmdline", child.id())).unwrap_or_default();
+            if String::from_utf8_lossy(&cmdline).contains("antigravity") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        dir.write_lock(&format!("{}-{}", host, child.id()));
+        let result = clear_stale_antigravity_singleton_lock(&dir.0);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(result.is_err());
+        assert!(dir.has("SingletonLock"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn singleton_lock_from_other_host_is_kept() {
+        let dir = LockDir::new("other-host");
+        dir.write_lock("definitely-not-this-host.invalid-12345");
+        clear_stale_antigravity_singleton_lock(&dir.0).expect("other host is not an error");
+        assert!(dir.has("SingletonLock"));
+    }
 }
