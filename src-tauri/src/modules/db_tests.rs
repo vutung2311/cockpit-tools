@@ -264,3 +264,79 @@ fn ide_profile_switch_updates_a_linked_database_in_place() {
         .is_symlink());
     assert_eq!(get(&conn, AUTH_SYNC), None);
 }
+
+#[test]
+fn test_inject_user_status_overwrites_on_account_switch() {
+    let conn = Connection::open_in_memory().expect("open memory db");
+    conn.execute(
+        "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)",
+        [],
+    )
+    .expect("create ItemTable");
+
+    inject_user_status(&conn, "user_a@example.com", false).expect("inject user a");
+    let val_a: String = conn
+        .query_row(
+            "SELECT value FROM ItemTable WHERE key = 'antigravityUnifiedStateSync.userStatus'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read user a");
+    let decoded_a = general_purpose::STANDARD.decode(&val_a).expect("decode");
+    let email_a = protobuf::extract_email_from_unified_user_status(&decoded_a);
+    assert_eq!(
+        email_a.as_deref(),
+        Some("user_a@example.com"),
+        "user a email should be present"
+    );
+
+    inject_user_status(&conn, "user_a@example.com", false).expect("inject user a again");
+    let val_a_again: String = conn
+        .query_row(
+            "SELECT value FROM ItemTable WHERE key = 'antigravityUnifiedStateSync.userStatus'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read user a again");
+    assert_eq!(val_a, val_a_again, "same user status should be preserved");
+
+    inject_user_status(&conn, "user_b@example.com", false).expect("inject user b");
+    let val_b: String = conn
+        .query_row(
+            "SELECT value FROM ItemTable WHERE key = 'antigravityUnifiedStateSync.userStatus'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read user b");
+    let decoded_b = general_purpose::STANDARD.decode(&val_b).expect("decode");
+    let email_b = protobuf::extract_email_from_unified_user_status(&decoded_b);
+    assert_eq!(
+        email_b.as_deref(),
+        Some("user_b@example.com"),
+        "user b email should be present"
+    );
+}
+
+#[test]
+fn test_inject_token_clears_legacy_antigravity_auth_status() {
+    let (_dir, db_path, conn) = profile();
+    conn.execute(
+        "INSERT INTO ItemTable (key, value) VALUES ('antigravityAuthStatus', '{\"old\":\"data\"}')",
+        [],
+    )
+    .expect("insert legacy auth");
+
+    inject_account_token_to_path(&db_path, &account("test")).expect("inject token");
+
+    let auth_status_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM ItemTable WHERE key = 'antigravityAuthStatus'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count auth status");
+    assert_eq!(
+        auth_status_count, 0,
+        "legacy antigravityAuthStatus must be deleted"
+    );
+}
