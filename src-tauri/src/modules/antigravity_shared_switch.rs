@@ -124,14 +124,34 @@ pub(crate) fn switch(
                 stopped_hubs.push(candidate);
             }
         }
-        let write_credentials = || match target {
-            SwitchTarget::Cli => {
-                antigravity_credential::write_antigravity_cli_switch_credentials(account)
+        let write_credentials = || {
+            match target {
+                SwitchTarget::Cli => {
+                    antigravity_credential::write_antigravity_cli_switch_credentials(account)?;
+                }
+                _ => {
+                    antigravity_credential::write_antigravity_desktop_switch_credentials(
+                        account,
+                        desktop_is_shared,
+                    )?;
+                }
             }
-            _ => antigravity_credential::write_antigravity_desktop_switch_credentials(
-                account,
-                desktop_is_shared,
-            ),
+            if let Ok(legacy_dir) = modules::antigravity_paths::legacy_default_user_data_dir() {
+                if legacy_dir.exists() {
+                    crate::commands::account::update_antigravity_app_storage(&legacy_dir, account);
+                    if let Ok(db_path) = modules::antigravity_paths::legacy_state_db_path() {
+                        if db_path.exists() {
+                            let _ = modules::db::inject_account_token_to_path(&db_path, account);
+                        }
+                    }
+                }
+            }
+            if let Ok(ide_dir) = instance::get_default_user_data_dir() {
+                if ide_dir.exists() && ide_profile.as_deref() != Some(ide_dir.as_path()) {
+                    let _ = instance::inject_account_to_profile_with_account(&ide_dir, account);
+                }
+            }
+            Ok(())
         };
         sync_ide_profile(ide_profile.as_deref(), account, write_credentials)
     })();
@@ -192,8 +212,8 @@ fn close_desktop_for_shared_switch(last_pid: Option<u32>) -> Result<Option<Vec<S
     if running_pid.is_none() {
         return Ok(None);
     }
-    let dir = modules::antigravity_paths::legacy_default_user_data_dir()?;
-    let dir = dir.to_string_lossy();
+    let dir_path = modules::antigravity_paths::legacy_default_user_data_dir()?;
+    let dir = dir_path.to_string_lossy();
     let debug_args = process::capture_antigravity_restart_debug_args(
         process::AntigravityRestartClient::Desktop,
         &dir,
@@ -207,6 +227,8 @@ fn close_desktop_for_shared_switch(last_pid: Option<u32>) -> Result<Option<Vec<S
         20,
         process::AntigravityCloseMode::Restart,
     )?;
+    process::close_antigravity_legacy_background_processes(5)?;
+    process::clear_stale_antigravity_singleton_lock(&dir_path)?;
     Ok(Some(debug_args))
 }
 

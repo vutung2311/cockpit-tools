@@ -318,3 +318,6 @@ async fn connection(
         }
     }
 }
+#[cfg(test)]
+#[path = "codex_app_injection_live_tests.rs"]
+mod tests;
