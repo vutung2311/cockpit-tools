@@ -204,6 +204,9 @@ fn write_enterprise_and_onboarding(
     )
     .map_err(|e| format!("写入 Onboarding 标记失败: {}", e))?;
 
+    // 清理遗留的旧版独立版认证状态，避免与新 OAuth Token 冲突
+    let _ = conn.execute("DELETE FROM ItemTable WHERE key = 'antigravityAuthStatus'", []);
+
     Ok(())
 }
 
