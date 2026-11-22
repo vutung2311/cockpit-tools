@@ -212,3 +212,6 @@ async fn read_idle_status(mut socket: WebSocketStream<UnixStream>) -> Option<boo
         }
     }
 }
+#[cfg(test)]
+#[path = "codex_cli_daemon_activity_tests.rs"]
+mod tests;
