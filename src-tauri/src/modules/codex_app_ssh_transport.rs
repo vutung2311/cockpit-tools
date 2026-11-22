@@ -54,3 +54,6 @@ async fn evaluate_once(url: &str, script: &str) -> Result<Value, String> {
     }
     Err("bridge_closed".into())
 }
+#[cfg(test)]
+#[path = "codex_app_ssh_transport_tests.rs"]
+mod tests;
