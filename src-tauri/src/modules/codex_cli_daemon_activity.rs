@@ -123,3 +123,6 @@ async fn connect_owned_daemon(
         .ok()
         .map(|(socket, _)| socket)
 }
+#[cfg(test)]
+#[path = "codex_cli_daemon_activity_tests.rs"]
+mod tests;
