@@ -572,3 +572,7 @@ pub(super) fn acknowledges_generation(entry: &Value, generation: &str, expected_
     // Acknowledge the requested effective flag, rather than requiring true.
     has_generation(entry, generation) && (entry["enabled"] != false) == expected_enabled
 }
+
+#[cfg(test)]
+#[path = "t3code_provider_live_tests.rs"]
+mod tests;
