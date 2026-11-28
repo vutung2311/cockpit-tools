@@ -656,22 +656,5 @@ pub(super) fn acknowledges_generation(entry: &Value, generation: &str, expected_
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn distinguishes_model_refresh_interruptions_from_rejected_requests() {
-        assert_eq!(
-            decode_rpc_exit(&json!({ "_tag": "Failure", "cause": [{ "_tag": "Interrupt" }] })),
-            Err(ProviderRpcError::Interrupted)
-        );
-        assert_eq!(
-            decode_rpc_exit(&json!({ "_tag": "Failure", "cause": [{ "_tag": "Fail" }] })),
-            Err(ProviderRpcError::Rejected)
-        );
-        assert_eq!(
-            decode_rpc_exit(&json!({ "_tag": "Success", "value": { "providers": [] } })),
-            Ok(json!({ "providers": [] }))
-        );
-    }
-}
+#[path = "t3code_provider_live_tests.rs"]
+mod tests;
