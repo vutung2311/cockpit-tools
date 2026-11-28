@@ -39,6 +39,7 @@ pub fn close_antigravity_instances(
         user_data_dirs,
         timeout_secs,
         close_pids,
+        force_close_pids,
         move || {
             Ok(collect_antigravity_process_entries_for_managed_dirs(
                 &collect_dirs,
@@ -122,6 +123,7 @@ fn close_antigravity_legacy_instances_with_probe(
         user_data_dirs,
         timeout_secs,
         close_pids,
+        force_close_pids,
         &probe,
         |entries, target_dirs| {
             select_main_pids_by_target_dirs(entries, target_dirs, default_dir.as_deref())
@@ -353,6 +355,7 @@ fn close_user_data_dir_scoped_instances(
         user_data_dirs,
         timeout_secs,
         close_pids,
+        force_close_pids,
         || Ok(collect_entries()),
         |entries, target_dirs| {
             select_main_pids_by_target_dirs(entries, target_dirs, default_dir.as_deref())
@@ -692,6 +695,7 @@ pub fn close_trae_platform_instances(
         user_data_dirs,
         timeout_secs,
         close_pids,
+        force_close_pids,
         || Ok(collect_trae_process_entries_for_platform(platform)),
         |entries, target_dirs| {
             select_main_pids_by_target_dirs(entries, target_dirs, default_dir.as_deref())
