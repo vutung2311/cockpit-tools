@@ -281,12 +281,23 @@ fn ws_auth_token() -> &'static str {
     WS_AUTH_TOKEN.as_str()
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for idx in 0..max_len {
+        let lhs = a.get(idx).copied().unwrap_or(0);
+        let rhs = b.get(idx).copied().unwrap_or(0);
+        diff |= usize::from(lhs ^ rhs);
+    }
+    diff == 0
+}
+
 fn require_ws_auth(auth_token: Option<&str>, operation: &str) -> Result<(), String> {
     let Some(token) = auth_token.map(str::trim).filter(|value| !value.is_empty()) else {
         crate::modules::logger::log_warn(&format!("[WS] 拒绝未鉴权高危请求: {}", operation));
         return Err("WebSocket 高危账号操作需要会话鉴权 token".to_string());
     };
-    if token != ws_auth_token() {
+    if !constant_time_eq(token.as_bytes(), ws_auth_token().as_bytes()) {
         crate::modules::logger::log_warn(&format!("[WS] 拒绝鉴权失败高危请求: {}", operation));
         return Err("WebSocket 会话鉴权失败".to_string());
     }
@@ -1236,5 +1247,15 @@ mod origin_tests {
         assert!(!is_allowed_ws_origin(Some("https://evil.example")));
         assert!(!is_allowed_ws_origin(Some("http://localhost.evil.example")));
         assert!(!is_allowed_ws_origin(Some("null")));
+    }
+
+    #[test]
+    fn require_ws_auth_uses_constant_time_comparison() {
+        assert!(super::constant_time_eq(b"tok", b"tok"));
+        assert!(!super::constant_time_eq(b"tok", b"toK"));
+        assert!(!super::constant_time_eq(b"tok", b"tok2"));
+        assert!(super::require_ws_auth(None, "test").is_err());
+        assert!(super::require_ws_auth(Some("invalid"), "test").is_err());
+        assert!(super::require_ws_auth(Some(super::ws_auth_token()), "test").is_ok());
     }
 }

@@ -2754,7 +2754,8 @@ fn persist_user_config(config: &UserConfig) -> Result<(), String> {
     let json =
         serde_json::to_string_pretty(config).map_err(|e| format!("序列化配置失败: {}", e))?;
 
-    crate::modules::atomic_write::write_string_atomic(&config_path, &json)
+    // 本地加固：配置含 webdav_sync_password 与 report_token 等凭据，按密钥文件写入（0600，无 .bak）。
+    crate::modules::atomic_write::write_secret_string_atomic(&config_path, &json)
         .map_err(|e| format!("写入配置文件失败: {}", e))?;
 
     Ok(())

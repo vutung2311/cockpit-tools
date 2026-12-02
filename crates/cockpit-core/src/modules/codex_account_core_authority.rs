@@ -637,7 +637,7 @@ pub fn write_auth_file_to_dir(base_dir: &Path, account: &CodexAccount) -> Result
     let auth_file = build_merged_auth_file_value(base_dir, account)?;
     let content =
         serde_json::to_string_pretty(&auth_file).map_err(|e| format!("序列化失败: {}", e))?;
-    write_string_atomic(&auth_path, &content).map_err(|e| {
+    crate::modules::atomic_write::write_secret_string_atomic(&auth_path, &content).map_err(|e| {
         format!(
             "写入 auth.json 失败: path={}, error={}",
             auth_path.display(),

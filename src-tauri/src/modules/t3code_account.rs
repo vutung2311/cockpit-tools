@@ -259,7 +259,7 @@ pub fn load_account(account_id: &str) -> Option<T3CodeAccount> {
 fn save_account_file(account: &T3CodeAccount) -> Result<(), String> {
     let content =
         crate::modules::secure_account_storage::serialize_account_file("t3code", account)?;
-    atomic_write::write_string_atomic(&account_path(&account.id)?, &content)
+    atomic_write::write_secret_string_atomic(&account_path(&account.id)?, &content)
         .map_err(|error| format!("保存 T3 Code 账号失败: {}", error))
 }
 
@@ -1044,9 +1044,8 @@ pub fn inject_to_state_dir(account_id: &str, state_dir: &Path) -> Result<T3CodeA
             .unwrap_or_else(|| json!({ CLERK_JWT_KEY: account.clerk_jwt }));
         let content = serde_json::to_string_pretty(&payload)
             .map_err(|error| format!("序列化 T3 Code Clerk 凭据失败: {}", error))?;
-        atomic_write::write_string_atomic(&token_path, &content)
+        atomic_write::write_secret_string_atomic(&token_path, &content)
             .map_err(|error| format!("写入 T3 Code Clerk 凭据失败: {}", error))?;
-        set_unix_permissions(&token_path, 0o600);
     }
 
     account.last_used = now_ts();
