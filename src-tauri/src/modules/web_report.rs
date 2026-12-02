@@ -552,9 +552,22 @@ async fn handle_connection(mut stream: TcpStream, port: u16) -> Result<(), Strin
     Ok(())
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for idx in 0..max_len {
+        let lhs = a.get(idx).copied().unwrap_or(0);
+        let rhs = b.get(idx).copied().unwrap_or(0);
+        diff |= usize::from(lhs ^ rhs);
+    }
+    diff == 0
+}
+
 fn report_token_matches(enabled: bool, configured_token: &str, request_token: &str) -> bool {
     let configured_token = configured_token.trim();
-    enabled && !configured_token.is_empty() && request_token == configured_token
+    enabled
+        && !configured_token.is_empty()
+        && constant_time_eq(request_token.as_bytes(), configured_token.as_bytes())
 }
 
 async fn write_response(
@@ -564,7 +577,7 @@ async fn write_response(
     body: &str,
 ) -> Result<(), String> {
     let header = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
         status,
         content_type,
         body.as_bytes().len()

@@ -59,6 +59,9 @@ pub struct ServerStatus {
     pub pid: u32,
     /// 启动时间戳
     pub started_at: i64,
+    /// 当前进程随机生成的 WebSocket 高危操作鉴权 token
+    #[serde(default)]
+    pub auth_token: String,
 }
 
 /// 用户配置（持久化存储）
@@ -1711,7 +1714,8 @@ fn persist_user_config(config: &UserConfig) -> Result<(), String> {
     let json =
         serde_json::to_string_pretty(config).map_err(|e| format!("序列化配置失败: {}", e))?;
 
-    crate::modules::atomic_write::write_string_atomic(&config_path, &json)
+    // 本地加固：配置含 webdav_sync_password 与 report_token 等凭据，按密钥文件写入（0600，无 .bak）。
+    crate::modules::atomic_write::write_secret_string_atomic(&config_path, &json)
         .map_err(|e| format!("写入配置文件失败: {}", e))?;
 
     Ok(())
@@ -1832,7 +1836,8 @@ pub fn save_server_status(status: &ServerStatus) -> Result<(), String> {
     let json =
         serde_json::to_string_pretty(status).map_err(|e| format!("序列化状态失败: {}", e))?;
 
-    crate::modules::atomic_write::write_string_atomic(&status_path, &json)
+    // 本地加固：状态文件包含 WS 会话鉴权 token，按密钥文件写入（0600，无 .bak）。
+    crate::modules::atomic_write::write_secret_string_atomic(&status_path, &json)
         .map_err(|e| format!("写入状态文件失败: {}", e))?;
 
     crate::modules::logger::log_info(&format!(
@@ -1844,7 +1849,7 @@ pub fn save_server_status(status: &ServerStatus) -> Result<(), String> {
 }
 
 /// 初始化服务状态（WebSocket 启动后调用）
-pub fn init_server_status(actual_port: u16) -> Result<(), String> {
+pub fn init_server_status(actual_port: u16, auth_token: String) -> Result<(), String> {
     // 更新运行时状态
     if let Ok(mut state) = get_runtime_state().write() {
         state.actual_port = Some(actual_port);
@@ -1855,6 +1860,7 @@ pub fn init_server_status(actual_port: u16) -> Result<(), String> {
         version: env!("CARGO_PKG_VERSION").to_string(),
         pid: std::process::id(),
         started_at: chrono::Utc::now().timestamp(),
+        auth_token,
     };
 
     save_server_status(&status)?;

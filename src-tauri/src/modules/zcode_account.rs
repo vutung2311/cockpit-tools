@@ -212,7 +212,7 @@ pub fn load_account(account_id: &str) -> Option<ZcodeAccount> {
 
 fn save_account_file(account: &ZcodeAccount) -> Result<(), String> {
     let content = crate::modules::secure_account_storage::serialize_account_file("zcode", account)?;
-    atomic_write::write_string_atomic(&account_path(&account.id)?, &content)
+    atomic_write::write_secret_string_atomic(&account_path(&account.id)?, &content)
         .map_err(|error| format!("保存 ZCode 账号失败: {}", error))
 }
 
@@ -1114,7 +1114,7 @@ fn write_account_to_credentials_path_with_home(
     fs::create_dir_all(parent).map_err(|error| format!("创建 ZCode 凭据目录失败: {}", error))?;
     let content = serde_json::to_string_pretty(&Value::Object(values))
         .map_err(|error| format!("序列化 ZCode 凭据失败: {}", error))?;
-    atomic_write::write_string_atomic(path, &content)
+    atomic_write::write_secret_string_atomic(path, &content)
         .map_err(|error| format!("写入 ZCode 凭据失败: {}", error))
 }
 

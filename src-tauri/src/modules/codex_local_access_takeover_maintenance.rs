@@ -432,7 +432,7 @@ fn persist_takeover_connection(
             )?;
         }
         if let Some(auth) = updated_auth {
-            write_string_atomic(&auth_path, auth)?;
+            crate::modules::atomic_write::write_secret_string_atomic(&auth_path, auth)?;
         }
         save_marker()
     })();
