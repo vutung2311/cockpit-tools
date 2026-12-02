@@ -196,6 +196,7 @@ fn replace_secret_file(
     use sha2::{Digest, Sha256};
     use std::io::Write;
     let parent = path.parent().ok_or("无法定位目标目录")?;
+    fs::create_dir_all(parent).map_err(|e| format_io_error("创建目录", parent, &e))?;
     let temp = build_temp_file_path(parent, path, "secret");
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);

@@ -60,6 +60,18 @@ require src-tauri/src/modules/kiro_oauth.rs 'normalize_idc_region(resolve_idc_re
 require src-tauri/src/modules/webdav_sync.rs 'ensure_secure_transport(&normalized_base_url)' "WebDAV https-only"
 require src-tauri/src/modules/diagnostics.rs 'BEARER_SCHEME_RE' "Sentry bearer redaction"
 require src/pages/ApiKeyFunPage.tsx 'isApiKeyFunHostUrl(remoteBaseUrl)' "APIKEY.FUN base URL pinned to apikey.fan"
+require crates/cockpit-core/src/modules/websocket.rs 'accept_hdr_async(stream, check_ws_origin)' "cockpit-core WebSocket Origin check"
+require crates/cockpit-core/src/modules/websocket.rs 'require_ws_auth' "cockpit-core WebSocket session auth"
+require crates/cockpit-core/src/modules/config.rs 'write_secret_string_atomic(&status_path' "cockpit-core server.json written 0600"
+require crates/cockpit-core/src/modules/config.rs 'write_secret_string_atomic(&config_path' "cockpit-core config.json written 0600"
+require crates/cockpit-core/src/modules/account.rs 'restrict_data_dir_permissions(&data_dir)' "cockpit-core data dir 0700"
+require crates/cockpit-core/src/modules/kiro_oauth.rs 'normalize_idc_region(' "cockpit-core Kiro refresh region validated"
+require crates/cockpit-core/src/modules/oauth_pending_state.rs 'write_secret_string_atomic(&path' "cockpit-core OAuth pending state written 0600"
+require src-tauri/src/modules/config.rs 'write_secret_string_atomic(&config_path' "config.json written 0600"
+require src-tauri/src/modules/t3code_account.rs 'write_secret_string_atomic(&token_path' "T3 Code Clerk token written 0600"
+require src-tauri/src/modules/zcode_account.rs 'write_secret_string_atomic(path, &content)' "ZCode credentials written 0600"
+require src-tauri/src/modules/web_report.rs 'constant_time_eq' "web report uses constant-time token comparison"
+require src-tauri/src/modules/websocket.rs 'constant_time_eq' "WebSocket uses constant-time token comparison"
 
 # A guard only helps if nothing goes around it: every command handler must be
 # wrapped in ipc_guard::guard (only lib.rs and frontend_smoke.rs may register one),
@@ -73,7 +85,7 @@ if [ "$handlers" -lt 1 ] || [ "$handlers" -gt 2 ] || [ -n "$unguarded_handlers" 
   fi
   fail=1
 fi
-unguarded_ws="$(grep -rlF --include='*.rs' 'accept_async(' src-tauri/src | grep -v '_tests' || true)"
+unguarded_ws="$(grep -rlF --include='*.rs' 'accept_async(' src-tauri/src crates/cockpit-core/src | grep -v '_tests' || true)"
 if [ -n "$unguarded_ws" ]; then
   echo "FORBIDDEN: WebSocket accept without Origin check in: $unguarded_ws" >&2
   fail=1
@@ -116,6 +128,7 @@ if [ "${SKIP_CARGO:-0}" != "1" ]; then
   echo "== cargo check + hardening tests =="
   cargo check -p cockpit-tools --tests
   cargo test -p cockpit-tools --lib -- ipc_guard origin_tests webdav diagnostics external_import
+  cargo test -p cockpit-core --lib -- origin_tests auth_tests kiro_oauth oauth_pending_state
 fi
 
 echo

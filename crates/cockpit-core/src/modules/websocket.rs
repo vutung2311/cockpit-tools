@@ -1,7 +1,9 @@
 //! WebSocket 服务模块
 //! 提供本地 WebSocket 服务供 VS Code 扩展实时通信
 
+use base64::{engine::general_purpose, Engine as _};
 use futures_util::{SinkExt, StreamExt};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 #[cfg(target_os = "windows")]
@@ -13,6 +15,8 @@ use tokio::sync::{broadcast, oneshot, Mutex, RwLock};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::config::{get_preferred_port, init_server_status, PORT_RANGE};
+
+const WS_AUTH_TOKEN_BYTES: usize = 32;
 
 /// 消息类型
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,7 +65,11 @@ pub enum WsMessage {
 
     /// 请求获取账号列表（包含 Token）
     #[serde(rename = "request.get_accounts_with_tokens")]
-    GetAccountsWithTokens { request_id: String },
+    GetAccountsWithTokens {
+        request_id: String,
+        #[serde(default)]
+        auth_token: Option<String>,
+    },
 
     /// 请求获取当前账号
     #[serde(rename = "request.get_current_account")]
@@ -87,6 +95,8 @@ pub enum WsMessage {
     #[serde(rename = "request.add_account")]
     AddAccount {
         request_id: String,
+        #[serde(default)]
+        auth_token: Option<String>,
         email: String,
         refresh_token: String,
         access_token: Option<String>,
@@ -95,7 +105,12 @@ pub enum WsMessage {
 
     /// 请求删除账号（扩展端删除后同步）
     #[serde(rename = "request.delete_account")]
-    DeleteAccountByEmail { request_id: String, email: String },
+    DeleteAccountByEmail {
+        request_id: String,
+        #[serde(default)]
+        auth_token: Option<String>,
+        email: String,
+    },
 
     /// 通知数据已变更
     #[serde(rename = "request.data_changed")]
@@ -236,12 +251,47 @@ impl WsServer {
 
 /// 全局 WebSocket 服务实例
 static WS_SERVER: std::sync::OnceLock<Arc<WsServer>> = std::sync::OnceLock::new();
+static WS_AUTH_TOKEN: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(generate_ws_auth_token);
 static PLUGIN_SWITCH_PENDING: std::sync::LazyLock<
     Mutex<HashMap<String, oneshot::Sender<PluginSwitchAccountResponsePayload>>>,
 > = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 #[cfg(target_os = "windows")]
 static WSL_PREFIXES16: std::sync::LazyLock<Vec<(u8, u8)>> =
     std::sync::LazyLock::new(resolve_wsl_network_prefixes16);
+
+fn generate_ws_auth_token() -> String {
+    let mut bytes = [0u8; WS_AUTH_TOKEN_BYTES];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn ws_auth_token() -> &'static str {
+    WS_AUTH_TOKEN.as_str()
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for idx in 0..max_len {
+        let lhs = a.get(idx).copied().unwrap_or(0);
+        let rhs = b.get(idx).copied().unwrap_or(0);
+        diff |= usize::from(lhs ^ rhs);
+    }
+    diff == 0
+}
+
+fn require_ws_auth(auth_token: Option<&str>, operation: &str) -> Result<(), String> {
+    let Some(token) = auth_token.map(str::trim).filter(|value| !value.is_empty()) else {
+        crate::modules::logger::log_warn(&format!("[WS] 拒绝未鉴权高危请求: {}", operation));
+        return Err("WebSocket 高危账号操作需要会话鉴权 token".to_string());
+    };
+    if !constant_time_eq(token.as_bytes(), ws_auth_token().as_bytes()) {
+        crate::modules::logger::log_warn(&format!("[WS] 拒绝鉴权失败高危请求: {}", operation));
+        return Err("WebSocket 会话鉴权失败".to_string());
+    }
+    Ok(())
+}
 
 #[cfg(target_os = "windows")]
 fn push_prefix16(prefixes: &mut Vec<(u8, u8)>, ip_str: &str) {
@@ -498,8 +548,8 @@ pub async fn start_server() {
         None => return,
     };
 
-    // 保存服务状态到共享文件（供 VS Code 扩展读取）
-    if let Err(e) = init_server_status(port) {
+    // 保存服务状态到共享文件（供 VS Code 扩展读取，含本进程会话鉴权 token）
+    if let Err(e) = init_server_status(port, ws_auth_token().to_string()) {
         crate::modules::logger::log_error(&format!("[WS] 保存服务状态失败: {}", e));
     }
 
@@ -521,8 +571,55 @@ pub async fn start_server() {
 }
 
 /// 处理单个客户端连接
+/// 本地加固：浏览器会为 WebSocket 附带 Origin，且 WS 不受 CORS 约束。拒绝来自普通网页的
+/// 握手，避免任意网站枚举账号或触发切号；插件（Node 客户端）通常不带 Origin。
+fn is_allowed_ws_origin(origin: Option<&str>) -> bool {
+    let Some(origin) = origin.map(str::trim).filter(|value| !value.is_empty()) else {
+        return true;
+    };
+    let Ok(url) = url::Url::parse(origin) else {
+        return false;
+    };
+    match url.scheme() {
+        "vscode-webview" | "vscode-file" | "vscode" | "tauri" => true,
+        "http" | "https" => matches!(
+            url.host(),
+            Some(url::Host::Domain("localhost"))
+                | Some(url::Host::Domain("tauri.localhost"))
+                | Some(url::Host::Ipv4(std::net::Ipv4Addr::LOCALHOST))
+        ) || matches!(url.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback()),
+        _ => false,
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn check_ws_origin(
+    request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+    response: tokio_tungstenite::tungstenite::handshake::server::Response,
+) -> Result<
+    tokio_tungstenite::tungstenite::handshake::server::Response,
+    tokio_tungstenite::tungstenite::handshake::server::ErrorResponse,
+> {
+    let origin = request
+        .headers()
+        .get("origin")
+        .and_then(|value| value.to_str().ok());
+    if is_allowed_ws_origin(origin) {
+        return Ok(response);
+    }
+    crate::modules::logger::log_warn(&format!(
+        "[WS] 拒绝非本地来源的握手: origin={}",
+        origin.unwrap_or("-")
+    ));
+    let mut error = tokio_tungstenite::tungstenite::handshake::server::ErrorResponse::new(Some(
+        "origin not allowed".to_string(),
+    ));
+    *error.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN;
+    Err(error)
+}
+
 async fn handle_connection(server: Arc<WsServer>, stream: TcpStream, addr: SocketAddr) {
-    let ws_stream = match tokio_tungstenite::accept_async(stream).await {
+    let ws_stream = match tokio_tungstenite::accept_hdr_async(stream, check_ws_origin).await {
         Ok(ws) => ws,
         Err(e) => {
             crate::modules::logger::log_error(&format!("[WS] 握手失败 {}: {}", addr, e));
@@ -636,10 +733,15 @@ async fn handle_client_message(
             }
         }
 
-        WsMessage::GetAccountsWithTokens { request_id } => {
+        WsMessage::GetAccountsWithTokens {
+            request_id,
+            auth_token,
+        } => {
             crate::modules::logger::log_info("[WS] 收到获取账号列表(含Token)请求");
 
-            let response = match get_accounts_with_tokens_info() {
+            let response = match require_ws_auth(auth_token.as_deref(), "get_accounts_with_tokens")
+                .and_then(|_| get_accounts_with_tokens_info())
+            {
                 Ok((accounts, current_id)) => WsMessage::AccountsWithTokensResponse {
                     request_id,
                     accounts,
@@ -779,6 +881,7 @@ async fn handle_client_message(
 
         WsMessage::AddAccount {
             request_id,
+            auth_token,
             email,
             refresh_token,
             access_token,
@@ -786,25 +889,23 @@ async fn handle_client_message(
         } => {
             crate::modules::logger::log_info("[WS] 收到添加账号请求");
 
-            let response = match handle_add_account(
-                &email,
-                &refresh_token,
-                access_token.as_deref(),
-                expires_at,
-            ) {
-                Ok(msg) => {
-                    // 广播数据变更（同时发送 Tauri 事件通知前端）
-                    broadcast_data_changed("extension_add_account");
-                    WsMessage::SuccessResponse {
-                        request_id,
-                        message: msg,
+            let response =
+                match require_ws_auth(auth_token.as_deref(), "add_account").and_then(|_| {
+                    handle_add_account(&email, &refresh_token, access_token.as_deref(), expires_at)
+                }) {
+                    Ok(msg) => {
+                        // 广播数据变更（同时发送 Tauri 事件通知前端）
+                        broadcast_data_changed("extension_add_account");
+                        WsMessage::SuccessResponse {
+                            request_id,
+                            message: msg,
+                        }
                     }
-                }
-                Err(e) => WsMessage::ErrorResponse {
-                    request_id,
-                    error: e,
-                },
-            };
+                    Err(e) => WsMessage::ErrorResponse {
+                        request_id,
+                        error: e,
+                    },
+                };
 
             if let Ok(json) = serde_json::to_string(&response) {
                 sender
@@ -814,10 +915,16 @@ async fn handle_client_message(
             }
         }
 
-        WsMessage::DeleteAccountByEmail { request_id, email } => {
+        WsMessage::DeleteAccountByEmail {
+            request_id,
+            auth_token,
+            email,
+        } => {
             crate::modules::logger::log_info("[WS] 收到删除账号请求");
 
-            let response = match handle_delete_account_by_email(&email) {
+            let response = match require_ws_auth(auth_token.as_deref(), "delete_account")
+                .and_then(|_| handle_delete_account_by_email(&email))
+            {
                 Ok(msg) => {
                     // 广播数据变更（同时发送 Tauri 事件通知前端）
                     broadcast_data_changed("extension_delete_account");
@@ -1064,4 +1171,44 @@ fn handle_set_language(language: &str, source: Option<&str>) -> Result<String, S
     broadcast_language_changed(&normalized, source.unwrap_or("ws"));
 
     Ok(format!("语言已更新为 {}", normalized))
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::is_allowed_ws_origin;
+
+    #[test]
+    fn allows_local_clients_and_rejects_websites() {
+        assert!(is_allowed_ws_origin(None));
+        assert!(is_allowed_ws_origin(Some("vscode-webview://abc")));
+        assert!(is_allowed_ws_origin(Some("http://localhost:1420")));
+        assert!(is_allowed_ws_origin(Some("http://127.0.0.1:3000")));
+        assert!(is_allowed_ws_origin(Some("tauri://localhost")));
+        assert!(!is_allowed_ws_origin(Some("https://evil.example")));
+        assert!(!is_allowed_ws_origin(Some("http://localhost.evil.example")));
+        assert!(!is_allowed_ws_origin(Some("null")));
+    }
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::{constant_time_eq, require_ws_auth, ws_auth_token};
+
+    #[test]
+    fn constant_time_eq_checks_exact_bytes_and_lengths() {
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"secreT"));
+        assert!(!constant_time_eq(b"secret", b"secret2"));
+        assert!(!constant_time_eq(b"secret2", b"secret"));
+        assert!(!constant_time_eq(b"", b"a"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn require_ws_auth_accepts_only_current_session_token() {
+        assert!(require_ws_auth(None, "test").is_err());
+        assert!(require_ws_auth(Some(""), "test").is_err());
+        assert!(require_ws_auth(Some("wrong-token"), "test").is_err());
+        assert!(require_ws_auth(Some(ws_auth_token()), "test").is_ok());
+    }
 }
