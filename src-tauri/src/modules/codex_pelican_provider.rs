@@ -110,19 +110,14 @@ async fn read_targets(
             .map_err(|_| "pelican.error.providerUnavailable".to_string())?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let path = crate::modules::account::get_data_dir()?.join("codex_model_providers.json");
-            // Bound a corrupt or unexpectedly large catalog before allocating it.
-            if std::fs::metadata(&path)
-                .map_err(|_| "pelican.error.providerUnavailable")?
-                .len()
-                > 16 * 1024 * 1024
-            {
-                return Err("pelican.error.providerUnavailable".into());
-            }
-            let raw =
-                std::fs::read_to_string(path).map_err(|_| "pelican.error.providerUnavailable")?;
-            let providers: Vec<Provider> = serde_json::from_str(&raw)
-                .map_err(|_| "pelican.error.providerUnavailable".to_string())?;
+            let data_dir = crate::modules::account::get_data_dir()?;
+            let providers: Vec<Provider> =
+                crate::modules::codex_model_provider_store::read_codex_model_providers_readonly_bounded_in_dir(
+                    &data_dir,
+                    16 * 1024 * 1024,
+                )
+                .map_err(|_| "pelican.error.providerUnavailable".to_string())?
+                .ok_or_else(|| "pelican.error.providerUnavailable".to_string())?;
             targets
                 .iter()
                 .map(|target| resolve(&providers, target))

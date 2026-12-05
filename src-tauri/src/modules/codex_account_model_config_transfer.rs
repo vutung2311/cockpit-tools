@@ -140,7 +140,12 @@ fn model_config_snapshot(base_dir: &Path) -> Result<ModelConfigSnapshot, String>
         });
     let service = content("api-service")
         .map(|raw| {
-            serde_json::from_str::<CodexLocalAccessCollection>(raw)
+            let service_path = model_config_file_path(base_dir, "api-service")
+                .map_err(|_| "MODEL_CONFIG_EXISTING_INVALID".to_string())?;
+            let (decoded, _, _) =
+                crate::modules::codex_local_access_store::decode_collection_raw(&service_path, raw)
+                    .map_err(|_| "MODEL_CONFIG_EXISTING_INVALID".to_string())?;
+            serde_json::from_str::<CodexLocalAccessCollection>(&decoded)
                 .map_err(|_| "MODEL_CONFIG_EXISTING_INVALID".to_string())
         })
         .transpose()?;
@@ -775,11 +780,19 @@ fn model_config_stage(
                 &mut service,
                 api_config.clone(),
             );
+            let service_path = crate::modules::codex_local_access::model_config_service_file_path()
+                .map_err(|_| "MODEL_CONFIG_SERIALIZE_FAILED".to_string())?;
+            let json_text = serde_json::to_string_pretty(&service)
+                .map_err(|_| "MODEL_CONFIG_SERIALIZE_FAILED".to_string())?;
+            let sealed = crate::modules::codex_local_access_store::seal_collection_json(
+                &service_path,
+                &json_text,
+            )
+            .map_err(|_| "MODEL_CONFIG_SERIALIZE_FAILED".to_string())?;
             set_file(
                 &mut files,
                 "api-service",
-                serde_json::to_string_pretty(&service)
-                    .map_err(|_| "MODEL_CONFIG_SERIALIZE_FAILED".to_string())?,
+                sealed,
             );
             changed_service = Some(service);
         }

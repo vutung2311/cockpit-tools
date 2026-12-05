@@ -84,7 +84,7 @@ pub async fn save_local_access_accounts_with_official_bindings(
     let next = tokio::task::spawn_blocking(move || {
         let path = local_access_file_path()?;
         let mut published = None;
-        update_string_atomic(&path, |current| {
+        update_collection_json_encrypted(&path, |current| {
             let mut next: CodexLocalAccessCollection = match current {
                 Some(raw) => {
                     serde_json::from_str(raw).map_err(|_| "CHATGPT_PLAN_STORAGE_FAILED")?
@@ -261,7 +261,7 @@ pub(crate) async fn migrate_legacy_official_member(id: &str, source: &str) -> Re
     let changed = tokio::task::spawn_blocking(move || {
         let path = local_access_file_path()?;
         let mut published = None;
-        update_string_atomic(&path, |current| {
+        update_collection_json_encrypted(&path, |current| {
             let collection: CodexLocalAccessCollection =
                 serde_json::from_str(current.ok_or("CHATGPT_PLAN_SERVICE_CHANGED")?)
                     .map_err(|_| "CHATGPT_PLAN_STORAGE_FAILED")?;

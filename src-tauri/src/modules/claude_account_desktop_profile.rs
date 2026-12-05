@@ -1199,7 +1199,7 @@ fn write_desktop_cookie_probe_file(
 ) -> Result<(), String> {
     let content = serde_json::to_string_pretty(export)
         .map_err(|e| format!("序列化 Claude Cookie 探测文件失败: {}", e))?;
-    atomic_write::write_string_atomic(path, &content)?;
+    atomic_write::write_secret_string_atomic(path, &content)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

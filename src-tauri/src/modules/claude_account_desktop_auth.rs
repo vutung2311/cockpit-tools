@@ -2148,7 +2148,7 @@ pub fn read_config_file(path: &Path) -> Result<Option<Value>, String> {
 fn write_config_file(path: &Path, config: &Value) -> Result<(), String> {
     let content = serde_json::to_string_pretty(config)
         .map_err(|e| format!("序列化 Claude config 失败: {}", e))?;
-    atomic_write::write_string_atomic(path, &content)?;
+    atomic_write::write_secret_string_atomic(path, &content)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

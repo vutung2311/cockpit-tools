@@ -658,7 +658,7 @@ fn ensure_storage_writable_for_import() -> Result<(), String> {
 fn write_auth_json_value(auth_path: &Path, auth_value: &serde_json::Value) -> Result<(), String> {
     let content =
         serde_json::to_string_pretty(auth_value).map_err(|e| format!("序列化失败: {}", e))?;
-    write_string_atomic(auth_path, &content).map_err(|e| {
+    crate::modules::atomic_write::write_secret_string_atomic(auth_path, &content).map_err(|e| {
         format!(
             "写入 auth.json 失败: path={}, error={}",
             auth_path.display(),

@@ -87,7 +87,7 @@ fn write_optional_profile_file(path: &Path, content: Option<&str>) -> Result<(),
             if path.file_name().and_then(|item| item.to_str()) == Some(CODEX_PROFILE_CONFIG_FILE) {
                 crate::modules::codex_config_format::write_codex_config_toml_atomic(path, &content)
             } else {
-                write_string_atomic(path, &content)
+                write_secret_string_atomic(path, &content)
             }
         }
         None => {
@@ -911,7 +911,18 @@ fn read_takeover_backups(path: &Path) -> Result<CodexLocalAccessTakeoverBackups,
     };
     // Keep an unreadable file at its original path. A later retry must continue
     // to distinguish unreadable backups from a file that never existed.
-    let mut file: Map<String, Value> = serde_json::from_str(&content).map_err(|error| {
+    let root = path
+        .parent()
+        .ok_or_else(|| format!("无效的 Codex API 服务接管备份路径: {}", path.display()))?;
+    let (decoded, _, _) = crate::modules::secure_account_storage::decode_raw_json_at(root, &content)
+        .map_err(|error| {
+            format!(
+                "解密 Codex API 服务接管备份失败，已保留原文件: path={}, error={}",
+                path.display(),
+                error
+            )
+        })?;
+    let mut file: Map<String, Value> = serde_json::from_str(&decoded).map_err(|error| {
         format!(
             "Codex API 服务接管备份无法读取，已保留原文件: path={}, line={}, column={}",
             path.display(),
@@ -974,7 +985,16 @@ fn write_takeover_backups(
         "profiles": profiles,
     }))
     .map_err(|e| format!("序列化 Codex API 服务接管备份失败: {}", e))?;
-    write_string_atomic(path, &content)
+    let root = path
+        .parent()
+        .ok_or_else(|| format!("无效的 Codex API 服务接管备份路径: {}", path.display()))?;
+    let sealed = crate::modules::secure_account_storage::serialize_raw_json_at(
+        root,
+        "codex-takeover-backups",
+        &content,
+    )
+    .map_err(|e| format!("加密 Codex API 服务接管备份失败: {}", e))?;
+    write_secret_string_atomic(path, &sealed)
         .map_err(|e| format!("写入 Codex API 服务接管备份失败: {}", e))
 }
 
@@ -1325,4 +1345,80 @@ fn restore_takeover_profiles_after_disable_with_projects(
     }
 
     Ok(project_state_deferred)
+}
+
+#[cfg(test)]
+mod takeover_backup_crypto_tests {
+    use super::*;
+
+    #[test]
+    fn takeover_backups_encrypts_at_rest_reads_legacy_plaintext_and_fails_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("codex_local_access_takeover_backups.json");
+        let bak_path = dir
+            .path()
+            .join("codex_local_access_takeover_backups.json.bak");
+        let profile_dir = dir.path().join("profile-a");
+        std::fs::create_dir_all(&profile_dir).expect("mkdir profile");
+        let profile_key = normalize_profile_dir_key(&profile_dir);
+
+        let backups = CodexLocalAccessTakeoverBackups {
+            version: CODEX_LOCAL_ACCESS_TAKEOVER_BACKUP_VERSION,
+            profiles: vec![CodexLocalAccessProfileTakeoverBackup {
+                profile_dir: profile_key.clone(),
+                auth_json: Some(r#"{"OPENAI_API_KEY":"sk-takeover-secret-1111"}"#.to_string()),
+                config_toml: Some("model_provider = \"openai\"".to_string()),
+                created_at: 100,
+                updated_at: 200,
+            }],
+            unreadable_profiles: Vec::new(),
+        };
+
+        std::fs::write(&bak_path, "stale-plaintext-bak").expect("seed stale bak");
+        write_takeover_backups(&path, &backups).expect("write encrypted backups");
+        assert!(!bak_path.exists());
+
+        let raw = std::fs::read_to_string(&path).expect("read raw");
+        assert!(!raw.contains("sk-takeover-secret-1111"));
+        assert!(raw.contains("AES-256-GCM"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let loaded = read_takeover_backups(&path).expect("read encrypted backups");
+        assert_eq!(loaded.profiles.len(), 1);
+        assert_eq!(
+            loaded.profiles[0].auth_json.as_deref(),
+            Some(r#"{"OPENAI_API_KEY":"sk-takeover-secret-1111"}"#)
+        );
+
+        // Tampered envelope must fail closed and preserve file on disk.
+        let mut env: Value = serde_json::from_str(&raw).expect("envelope json");
+        env["ciphertext"] = Value::String("AAAA".to_string());
+        std::fs::write(&path, serde_json::to_string(&env).expect("tampered")).expect("write tampered");
+        assert!(read_takeover_backups(&path).is_err());
+        assert!(path.exists());
+
+        // Legacy plaintext backup still decodes transparently.
+        let legacy = serde_json::json!({
+            "version": CODEX_LOCAL_ACCESS_TAKEOVER_BACKUP_VERSION,
+            "profiles": [{
+                "profileDir": profile_key,
+                "authJson": "{\"OPENAI_API_KEY\":\"sk-legacy-takeover-2222\"}",
+                "createdAt": 10,
+                "updatedAt": 20
+            }]
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&legacy).expect("legacy json"))
+            .expect("write legacy");
+        let legacy_loaded = read_takeover_backups(&path).expect("read legacy backups");
+        assert_eq!(legacy_loaded.profiles.len(), 1);
+        assert_eq!(
+            legacy_loaded.profiles[0].auth_json.as_deref(),
+            Some("{\"OPENAI_API_KEY\":\"sk-legacy-takeover-2222\"}")
+        );
+    }
 }

@@ -20,7 +20,7 @@ fn active_service_account_ids(
 
 /// Read the saved membership in pool order without starting the gateway.
 pub(crate) fn configured_active_pool_member_ids() -> Result<Vec<String>, String> {
-    let Some(content) = read_optional_profile_file(&local_access_file_path()?)? else {
+    let Some(content) = read_collection_json_optional(&local_access_file_path()?)? else {
         return Ok(Vec::new());
     };
     let mut collection: CodexLocalAccessCollection = serde_json::from_str(&content)
@@ -73,7 +73,7 @@ pub(crate) fn remember_chatgpt_plan_service_origin(id: &str, source: &str) -> Re
     let projection = codex_account::chatgpt_plan_projection_id(id)?;
     let path = local_access_file_path()?;
     let mut published = None;
-    update_string_atomic(&path, |current| {
+    update_collection_json_encrypted(&path, |current| {
         let current = current.ok_or("CHATGPT_PLAN_SERVICE_CHANGED")?;
         let mut collection: CodexLocalAccessCollection =
             serde_json::from_str(current).map_err(|_| "CHATGPT_PLAN_STORAGE_FAILED")?;
@@ -126,7 +126,7 @@ pub(crate) async fn pause_chatgpt_plan_service_endpoint(
     let changed = tokio::task::spawn_blocking(move || {
         let path = local_access_file_path()?;
         let mut next = None;
-        update_string_atomic(&path, |current| {
+        update_collection_json_encrypted(&path, |current| {
             let mut collection: CodexLocalAccessCollection =
                 serde_json::from_str(current.ok_or("CHATGPT_PLAN_SERVICE_CHANGED")?)
                     .map_err(|_| "CHATGPT_PLAN_STORAGE_FAILED")?;
@@ -191,7 +191,7 @@ pub(crate) async fn pause_official_service_binding(
     tokio::task::spawn_blocking(move || {
         let path = local_access_file_path()?;
         let mut published = None;
-        update_string_atomic(&path, |current| {
+        update_collection_json_encrypted(&path, |current| {
             let mut collection: CodexLocalAccessCollection =
                 serde_json::from_str(current.ok_or("CHATGPT_PLAN_SERVICE_CHANGED")?)
                     .map_err(|_| "CHATGPT_PLAN_STORAGE_FAILED")?;

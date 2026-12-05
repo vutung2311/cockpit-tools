@@ -99,7 +99,7 @@ pub fn replace_openai_codex_entry_from_codex(account: &CodexAccount) -> Result<(
     merge_hermes_auth_json(&mut auth, entry)?;
     let serialized = serde_json::to_string_pretty(&auth)
         .map_err(|e| format!("序列化 Hermes auth 失败: {}", e))?;
-    atomic_write::write_string_atomic(&path, &serialized)
+    atomic_write::write_secret_string_atomic(&path, &serialized)
         .map_err(|e| format!("写入 Hermes auth.json 失败: {}", e))?;
     logger::log_info(&format!(
         "[Hermes] 已同步 Codex OAuth 到 {}: email={}",

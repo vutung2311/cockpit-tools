@@ -130,7 +130,10 @@ pub(super) fn binding_snapshot(profile: &Path) -> Result<Option<String>, String>
         return Ok(None);
     };
     let data_dir = read_only_data_dir()?;
-    let Some(service) = read_small_file(&data_dir.join("codex_local_access.json"))? else {
+    let Some(service) = crate::modules::codex_local_access_store::read_collection_json_readonly_bounded(
+        &data_dir.join("codex_local_access.json"),
+        crate::modules::codex_local_access_store::COLLECTION_READONLY_MAX_BYTES,
+    )? else {
         return Ok(None);
     };
     let service: serde_json::Value = serde_json::from_str(&service)

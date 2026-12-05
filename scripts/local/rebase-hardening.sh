@@ -72,6 +72,15 @@ require src-tauri/src/modules/t3code_account.rs 'write_secret_string_atomic(&tok
 require src-tauri/src/modules/zcode_account.rs 'write_secret_string_atomic(path, &content)' "ZCode credentials written 0600"
 require src-tauri/src/modules/web_report.rs 'constant_time_eq' "web report uses constant-time token comparison"
 require src-tauri/src/modules/websocket.rs 'constant_time_eq' "WebSocket uses constant-time token comparison"
+require src-tauri/src/commands/codex_model_provider_commands.rs 'codex_model_provider_store' "codex_model_providers.json encrypted store used"
+require src-tauri/src/modules/codex_local_access_collection.rs 'update_collection_json_encrypted' "codex_local_access.json encrypted store used"
+require src-tauri/src/modules/codex_local_access_profile_takeover.rs 'codex-takeover-backups' "codex takeover backups encrypted at rest"
+require src-tauri/src/modules/codex_local_access_provider_gateway.rs 'codex-provider-gateway-state' "provider gateway state.json encrypted at rest"
+require src-tauri/src/modules/secure_account_storage.rs 'update_private_string_with_backup_atomic' "account backup encrypted and 0600 on switch-time update"
+require src-tauri/src/modules/codex_local_access_sidecar_config.rs 'write_secret_string_atomic_if_changed(&config_path' "sidecar config.json written 0600 no-bak"
+require src-tauri/src/modules/codex_account_projection.rs 'write_secret_string_atomic(auth_path' "projected Codex auth.json written 0600 no-bak"
+require src-tauri/src/modules/claude_account_desktop_auth.rs 'write_secret_string_atomic(path, &content)' "Claude Desktop auth config written 0600 no-bak"
+require src-tauri/src/modules/claude_desktop_gateway.rs 'constant_time_eq' "Claude Desktop gateway uses constant-time token comparison"
 
 # A guard only helps if nothing goes around it: every command handler must be
 # wrapped in ipc_guard::guard (only lib.rs and frontend_smoke.rs may register one),
@@ -127,7 +136,7 @@ if [ "${SKIP_CARGO:-0}" != "1" ]; then
   echo
   echo "== cargo check + hardening tests =="
   cargo check -p cockpit-tools --tests
-  cargo test -p cockpit-tools --lib -- ipc_guard origin_tests webdav diagnostics external_import
+  cargo test -p cockpit-tools --lib -- ipc_guard origin_tests webdav diagnostics external_import codex_model_provider_store codex_local_access_store
   cargo test -p cockpit-core --lib -- origin_tests auth_tests kiro_oauth oauth_pending_state
 fi
 

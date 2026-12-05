@@ -342,7 +342,7 @@ pub(crate) fn apply_attached_catalog_route_capabilities(
     else {
         return Ok(());
     };
-    let Some(content) = read_optional_profile_file(&local_access_file_path()?)? else {
+    let Some(content) = read_collection_json_optional(&local_access_file_path()?)? else {
         return Ok(());
     };
     let collection: CodexLocalAccessCollection =

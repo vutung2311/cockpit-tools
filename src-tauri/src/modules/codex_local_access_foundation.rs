@@ -29,7 +29,11 @@ use crate::models::codex_local_access::{
 use crate::models::{CodexInstanceApiRoute, CodexInstanceModelRouting};
 use crate::modules::atomic_write::{
     update_string_atomic, write_secret_string_atomic, write_secret_string_atomic_if_changed,
-    write_string_atomic, write_string_atomic_if_hash_matches,
+    write_string_atomic,
+};
+use crate::modules::codex_local_access_store::{
+    cas_write_collection_json_encrypted, decode_collection_bytes, decode_collection_raw,
+    read_collection_json_optional, update_collection_json_encrypted,
 };
 use crate::modules::{
     account, codex_account, codex_agent_identity, codex_oauth, codex_protocol, codex_quota,

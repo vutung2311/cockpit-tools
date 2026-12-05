@@ -181,7 +181,7 @@ fn persist_image_model_settings_with_sources(
     source_models: Option<Vec<String>>,
 ) -> Result<CodexLocalAccessCollection, String> {
     let mut published = None;
-    update_string_atomic(path, |current| {
+    update_collection_json_encrypted(path, |current| {
         let mut document = match current {
             Some(current) => serde_json::from_str::<Value>(current)
                 .map_err(|error| format!("读取最新生图型号配置失败: {}", error))?,
