@@ -105,7 +105,11 @@ pub(super) fn read_count(data_dir: &Path, gateway: &ProfileGatewayConfig) -> Opt
     {
         return None;
     }
-    let raw = recent_account::read_small_file(&data_dir.join("codex_local_access.json")).ok()??;
+    let raw = crate::modules::codex_local_access_store::read_collection_json_readonly_bounded(
+        &data_dir.join("codex_local_access.json"),
+        crate::modules::codex_local_access_store::COLLECTION_READONLY_MAX_BYTES,
+    )
+    .ok()??;
     let collection: CodexLocalAccessCollection = serde_json::from_str(&raw).ok()?;
     if url.port_or_known_default() != Some(collection.port) {
         return None;

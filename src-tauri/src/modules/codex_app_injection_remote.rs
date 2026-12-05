@@ -51,7 +51,12 @@ pub(super) fn dialog_endpoint(profile: &Path) -> Result<Option<Endpoint>, String
         return Ok(None);
     };
     let local = super::recent_account::read_only_data_dir()
-        .and_then(|dir| super::recent_account::read_small_file(&dir.join("codex_local_access.json")))
+        .and_then(|dir| {
+            crate::modules::codex_local_access_store::read_collection_json_readonly_bounded(
+                &dir.join("codex_local_access.json"),
+                crate::modules::codex_local_access_store::COLLECTION_READONLY_MAX_BYTES,
+            )
+        })
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())

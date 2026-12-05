@@ -127,21 +127,30 @@ pub(crate) fn read_or_create_key_at(path: &Path) -> Result<[u8; 32], String> {
     Ok(key)
 }
 
+#[allow(dead_code)]
+pub(crate) fn decrypt_envelope_bytes(
+    envelope: &SecureAccountEnvelope,
+    cipher: Aes256Gcm,
+) -> Result<Vec<u8>, String> {
+    if envelope.version != VERSION || envelope.algorithm != "AES-256-GCM" {
+        return Err("账号详情加密版本不受支持".to_string());
+    }
+    decrypt_payload_bytes(cipher, &envelope.nonce, &envelope.ciphertext)
+}
+
 pub(crate) fn decrypt_envelope<T: DeserializeOwned>(
     envelope: &SecureAccountEnvelope,
     cipher: Aes256Gcm,
 ) -> Result<T, String> {
-    if envelope.version != VERSION || envelope.algorithm != "AES-256-GCM" {
-        return Err("账号详情加密版本不受支持".to_string());
-    }
-    decrypt_payload(cipher, &envelope.nonce, &envelope.ciphertext)
+    let plaintext = decrypt_envelope_bytes(envelope, cipher)?;
+    serde_json::from_slice(&plaintext).map_err(|e| format!("解析账号详情明文失败: {}", e))
 }
 
-fn decrypt_payload<T: DeserializeOwned>(
+fn decrypt_payload_bytes(
     cipher: Aes256Gcm,
     nonce: &str,
     ciphertext: &str,
-) -> Result<T, String> {
+) -> Result<Vec<u8>, String> {
     let nonce = general_purpose::STANDARD
         .decode(nonce.trim())
         .map_err(|e| format!("解析账号详情 nonce 失败: {}", e))?;
@@ -151,9 +160,17 @@ fn decrypt_payload<T: DeserializeOwned>(
     let ciphertext = general_purpose::STANDARD
         .decode(ciphertext.trim())
         .map_err(|e| format!("解析账号详情密文失败: {}", e))?;
-    let plaintext = cipher
+    cipher
         .decrypt(Nonce::from_slice(&nonce), ciphertext.as_ref())
-        .map_err(|e| format!("解密账号详情失败: {:?}", e))?;
+        .map_err(|e| format!("解密账号详情失败: {:?}", e))
+}
+
+fn decrypt_payload<T: DeserializeOwned>(
+    cipher: Aes256Gcm,
+    nonce: &str,
+    ciphertext: &str,
+) -> Result<T, String> {
+    let plaintext = decrypt_payload_bytes(cipher, nonce, ciphertext)?;
     serde_json::from_slice(&plaintext).map_err(|e| format!("解析账号详情明文失败: {}", e))
 }
 

@@ -31,7 +31,7 @@ fn save_named_pool_settings_at_path(
     change: impl FnOnce(&mut CodexLocalAccessCollection) -> Result<(), String>,
 ) -> Result<CodexLocalAccessCollection, String> {
     let mut published = None;
-    update_string_atomic(path, |current| {
+    update_collection_json_encrypted(path, |current| {
         let mut collection = match current {
             Some(raw) => serde_json::from_str::<CodexLocalAccessCollection>(raw)
                 .map_err(|error| format!("读取账号池配置失败: {error}"))?,

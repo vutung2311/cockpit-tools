@@ -178,7 +178,7 @@ fn persist_account_concurrency_limit(
     max_concurrency: Option<u16>,
 ) -> Result<CodexLocalAccessCollection, String> {
     let mut published = None;
-    update_string_atomic(path, |current| {
+    update_collection_json_encrypted(path, |current| {
         let mut collection: CodexLocalAccessCollection = serde_json::from_str(
             current.ok_or("本地接入集合尚未创建")?,
         ).map_err(|error| error.to_string())?;
@@ -206,7 +206,7 @@ fn persist_account_quota_floor(
     floors: CodexLocalAccessQuotaFloors,
 ) -> Result<CodexLocalAccessCollection, String> {
     let mut published = None;
-    update_string_atomic(path, |current| {
+    update_collection_json_encrypted(path, |current| {
         let mut collection: CodexLocalAccessCollection = serde_json::from_str(
             current.ok_or("本地接入集合尚未创建")?,
         ).map_err(|error| error.to_string())?;
@@ -234,7 +234,7 @@ fn persist_account_speed(
     speed: Option<CodexAppSpeed>,
 ) -> Result<CodexLocalAccessCollection, String> {
     let mut published = None;
-    update_string_atomic(path, |current| {
+    update_collection_json_encrypted(path, |current| {
         let mut collection: CodexLocalAccessCollection = serde_json::from_str(
             current.ok_or("本地接入集合尚未创建")?,
         ).map_err(|error| error.to_string())?;

@@ -18,8 +18,6 @@ struct CodexModelProviderVisionEntry {
     credential_records: Vec<(String, CodexModelProviderVisionRecord)>,
 }
 
-const CODEX_MODEL_PROVIDERS_FILE: &str = "codex_model_providers.json";
-
 fn normalize_provider_vision_base_url(value: &str) -> Option<String> {
     let trimmed = value.trim().trim_end_matches('/').to_ascii_lowercase();
     if trimmed.is_empty() {
@@ -30,13 +28,17 @@ fn normalize_provider_vision_base_url(value: &str) -> Option<String> {
 }
 
 fn load_codex_model_provider_vision_entries() -> Vec<CodexModelProviderVisionEntry> {
-    let Ok(path) = account::get_data_dir().map(|dir| dir.join(CODEX_MODEL_PROVIDERS_FILE)) else {
+    let Ok(dir) = account::get_data_dir() else {
         return Vec::new();
     };
-    let Ok(content) = fs::read_to_string(&path) else {
+    let Ok(Some(value)) =
+        crate::modules::codex_model_provider_store::read_codex_model_providers_readonly_in_dir::<
+            Value,
+        >(&dir)
+    else {
         return Vec::new();
     };
-    parse_codex_model_provider_vision_entries(&content)
+    parse_codex_model_provider_vision_entries_value(&value)
 }
 
 fn provider_vision_record_from_config(
@@ -87,10 +89,17 @@ fn provider_vision_record_from_config(
     }
 }
 
+#[allow(dead_code)]
 fn parse_codex_model_provider_vision_entries(content: &str) -> Vec<CodexModelProviderVisionEntry> {
     let Ok(value) = serde_json::from_str::<Value>(content) else {
         return Vec::new();
     };
+    parse_codex_model_provider_vision_entries_value(&value)
+}
+
+fn parse_codex_model_provider_vision_entries_value(
+    value: &Value,
+) -> Vec<CodexModelProviderVisionEntry> {
     let Some(items) = value.as_array() else {
         return Vec::new();
     };

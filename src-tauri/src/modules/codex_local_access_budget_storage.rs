@@ -36,7 +36,7 @@ fn save_collection_key_usage_to_path(
     let snapshots: HashMap<_, _> = snapshots.iter().map(|key| (key.id.as_str(), key)).collect();
     // Request accounting owns only the counters. A late flush must not replay
     // routing settings or API key definitions captured before a user edit.
-    update_string_atomic(path, |current| {
+    update_collection_json_encrypted(path, |current| {
         let current = current.ok_or("API 服务配置文件不存在")?;
         let mut collection: Value = serde_json::from_str(current)
             .map_err(|error| format!("读取 API 服务配置失败: {error}"))?;

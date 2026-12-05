@@ -174,7 +174,12 @@ pub(super) fn read_only_data_dir() -> Result<std::path::PathBuf, String> {
 }
 
 fn read_keys(path: &Path) -> Result<Option<StoredKeys>, String> {
-    let Some(content) = read_small_file(path)? else {
+    let Some(content) =
+        crate::modules::codex_local_access_store::read_collection_json_readonly_bounded(
+            path,
+            crate::modules::codex_local_access_store::COLLECTION_READONLY_MAX_BYTES,
+        )?
+    else {
         return Ok(None);
     };
     serde_json::from_str(&content)

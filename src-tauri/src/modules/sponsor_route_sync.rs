@@ -4,14 +4,13 @@
 // 当本地已保存的供应商/账号地址命中历史线路时，自动改写为当前线路。
 
 use crate::modules::announcement::Sponsor;
-use crate::modules::{account, atomic_write, claude_account, codex_account, logger};
+use crate::modules::{account, atomic_write, claude_account, codex_account, codex_model_provider_store, logger};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 const SPONSOR_ROUTE_SYNC_STATE_FILE: &str = "sponsor_route_sync_state.json";
-const CODEX_MODEL_PROVIDERS_FILE: &str = "codex_model_providers.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -166,19 +165,15 @@ fn rewrite_codex_model_provider_base_urls(
 }
 
 fn sync_codex_model_provider_routes(rules: &[SponsorRouteRule]) -> Result<usize, String> {
-    let path = account::get_data_dir()?.join(CODEX_MODEL_PROVIDERS_FILE);
-    if !path.exists() {
+    let dir = account::get_data_dir()?;
+    let Some(mut value) =
+        codex_model_provider_store::read_codex_model_providers_readonly_in_dir::<Value>(&dir)?
+    else {
         return Ok(0);
-    }
-    let content = std::fs::read_to_string(&path)
-        .map_err(|error| format!("读取 Codex 模型供应商失败 ({}): {}", path.display(), error))?;
-    let mut value: Value = serde_json::from_str(&content)
-        .map_err(|error| format!("解析 Codex 模型供应商失败 ({}): {}", path.display(), error))?;
+    };
     let changed = rewrite_codex_model_provider_base_urls(&mut value, rules);
     if changed > 0 {
-        let content = serde_json::to_string_pretty(&value)
-            .map_err(|error| format!("序列化 Codex 模型供应商失败: {}", error))?;
-        atomic_write::write_string_atomic(&path, &content)?;
+        codex_model_provider_store::save_codex_model_providers_value_in_dir(&dir, &value)?;
     }
     Ok(changed)
 }

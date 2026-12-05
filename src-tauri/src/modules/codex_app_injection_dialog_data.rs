@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::recent_account::{open_gateway_logs, read_small_file, safe_account_id, RequestScope};
+use super::recent_account::{open_gateway_logs, safe_account_id, RequestScope};
 use crate::modules::codex_local_access::{injection_acp_member, AcpLaunchPlatform};
 
 #[path = "codex_app_injection_dialog_choice.rs"]
@@ -221,7 +221,10 @@ pub(super) fn matches_local_service(
     let Some(path) = conn.path().and_then(|path| Path::new(path).parent()) else {
         return Ok(false);
     };
-    let Some(config) = read_small_file(&path.join("codex_local_access.json"))? else {
+    let Some(config) = crate::modules::codex_local_access_store::read_collection_json_readonly_bounded(
+        &path.join("codex_local_access.json"),
+        crate::modules::codex_local_access_store::COLLECTION_READONLY_MAX_BYTES,
+    )? else {
         return Ok(false);
     };
     let config: Value = serde_json::from_str(&config).map_err(|e| e.to_string())?;
@@ -780,8 +783,11 @@ fn cache_identity(
     }
     metadata.created().ok().hash(&mut hash);
     if let Some(parent) = Path::new(path).parent() {
-        let raw = read_small_file(&parent.join("codex_local_access.json"))?
-            .ok_or("dialog service binding unavailable")?;
+        let raw = crate::modules::codex_local_access_store::read_collection_json_readonly_bounded(
+            &parent.join("codex_local_access.json"),
+            crate::modules::codex_local_access_store::COLLECTION_READONLY_MAX_BYTES,
+        )?
+        .ok_or("dialog service binding unavailable")?;
         let service: Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
         super::output_speed::service_binding_fields(&service, &bearer)
             .ok_or("dialog service key unavailable")?
@@ -815,7 +821,11 @@ fn read_gpt_api_key_count(data_dir: &Path, key_id: &str, cache_identity: &str) -
     // Reuse the bounded display cache, with a distinct namespace. The key
     // already includes profile, bearer key identity, config and DB identity.
     // Missing or temporarily unreadable account metadata is never cached as 0.
-    let raw = read_small_file(&data_dir.join("codex_local_access.json")).ok()??;
+    let raw = crate::modules::codex_local_access_store::read_collection_json_readonly_bounded(
+        &data_dir.join("codex_local_access.json"),
+        crate::modules::codex_local_access_store::COLLECTION_READONLY_MAX_BYTES,
+    )
+    .ok()??;
     let collection =
         serde_json::from_str::<crate::models::codex_local_access::CodexLocalAccessCollection>(&raw)
             .ok()?;

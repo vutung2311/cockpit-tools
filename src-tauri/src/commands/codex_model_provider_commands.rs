@@ -31,7 +31,6 @@ pub async fn codex_query_remote_key_data(base_url:String,api_key:String,resource
 // 配置持久化、模型发现、连接测试和用量解析。对外调用仍使用原有
 // `commands::codex::<command>` 路径，避免拆分影响命令注册和现有调用方。
 
-const CODEX_MODEL_PROVIDERS_FILE: &str = "codex_model_providers.json";
 const CODEX_MODEL_PROVIDER_TEST_TIMEOUT_SECS: u64 = 20;
 
 #[tauri::command]
@@ -47,9 +46,8 @@ pub async fn save_codex_account_groups(data: String, expected_revision: Option<u
 #[tauri::command]
 pub async fn load_codex_model_providers() -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(|| {
-        let path = account::get_data_dir()?.join(CODEX_MODEL_PROVIDERS_FILE);
-        if !path.exists() { return Ok("[]".to_string()); }
-        std::fs::read_to_string(&path).map_err(|error| format!("Failed to read codex model providers: {error}"))
+        let dir = account::get_data_dir()?;
+        crate::modules::codex_model_provider_store::load_codex_model_providers_json_in_dir(&dir)
     }).await.map_err(|error| error.to_string())?
 }
 
@@ -57,8 +55,7 @@ pub async fn load_codex_model_providers() -> Result<String, String> {
 pub async fn save_codex_model_providers(data: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let dir = account::get_data_dir()?;
-        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-        crate::modules::atomic_write::write_secret_string_atomic(&dir.join(CODEX_MODEL_PROVIDERS_FILE), &data)
+        crate::modules::codex_model_provider_store::save_codex_model_providers_json_in_dir(&dir, &data)
     }).await.map_err(|error| error.to_string())?
 }
 

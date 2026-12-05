@@ -29,7 +29,7 @@ fn pending_dir_path() -> Result<PathBuf, String> {
 fn write_secure_atomic(path: &Path, content: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        crate::modules::atomic_write::write_string_atomic(path, content)
+        crate::modules::atomic_write::write_secret_string_atomic(path, content)
     }
 
     #[cfg(not(target_os = "windows"))]
