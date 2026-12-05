@@ -929,7 +929,7 @@ pub async fn update_local_access_request_payload_logging(
 
 fn persist_request_payload_logging_at_path(path: &Path, enabled: bool) -> Result<i64, String> {
     let mut updated_at = 0;
-    update_string_atomic(path, |current| {
+    update_collection_json_encrypted(path, |current| {
         let current = current.ok_or_else(|| "本地接入集合尚未创建".to_string())?;
         let mut collection: CodexLocalAccessCollection = serde_json::from_str(current)
             .map_err(|error| format!("解析请求正文设置失败: {error}"))?;

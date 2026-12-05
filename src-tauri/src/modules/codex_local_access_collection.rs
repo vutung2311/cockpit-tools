@@ -72,16 +72,33 @@ fn load_collection_from_disk() -> Result<Option<CodexLocalAccessCollection>, Str
 }
 
 fn load_collection_from_path(path: &Path) -> Result<Option<CodexLocalAccessCollection>, String> {
-    if !path.exists() {
-        return Ok(None);
-    }
-
-    let content =
-        std::fs::read_to_string(&path).map_err(|e| format!("读取本地接入配置失败: {}", e))?;
-    match serde_json::from_str::<CodexLocalAccessCollection>(&content) {
-        Ok(parsed) => Ok(Some(parsed)),
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("读取本地接入配置失败: {}", error)),
+    };
+    let disk_hash: [u8; 32] = Sha256::digest(content.as_bytes()).into();
+    let (decoded_json, was_encrypted, needs_rewrite) = decode_collection_raw(path, &content)?;
+    match serde_json::from_str::<CodexLocalAccessCollection>(&decoded_json) {
+        Ok(parsed) => {
+            if needs_rewrite {
+                if let Err(error) =
+                    cas_write_collection_json_encrypted(path, disk_hash, || Ok(decoded_json.clone()))
+                {
+                    logger::log_codex_api_warn(&format!(
+                        "透明加密升级本地接入配置失败: path={}, error={}",
+                        path.display(),
+                        error
+                    ));
+                }
+            }
+            Ok(Some(parsed))
+        }
         Err(error) => {
-            match crate::modules::atomic_write::quarantine_file(&path, "invalid-json") {
+            if was_encrypted {
+                return Err(format!("解析加密的本地接入配置失败: {}", error));
+            }
+            match crate::modules::atomic_write::quarantine_file(path, "invalid-json") {
                 Ok(Some(backup_path)) => logger::log_codex_api_warn(&format!(
                     "本地接入配置解析失败，已隔离并使用默认关闭配置: path={}, backup={}, error={}",
                     path.display(),
@@ -158,7 +175,7 @@ fn migrate_gateway_defaults_on_disk(
     path: &Path,
 ) -> Result<CodexLocalAccessCollection, String> {
     let mut loaded = None;
-    update_string_atomic(path, |current| {
+    update_collection_json_encrypted(path, |current| {
         let current = current.ok_or_else(|| "API service configuration is missing".to_string())?;
         let collection: CodexLocalAccessCollection =
             serde_json::from_str(current).map_err(|error| error.to_string())?;
@@ -229,7 +246,19 @@ fn old_official_members_switch_to_local_without_losing_membership_or_scopes() {
         CodexLocalAccessImageGenerationPolicy::Enabled,
     );
     let converted = std::fs::read_to_string(&path).unwrap();
-    let document: Value = serde_json::from_str(&converted).unwrap();
+    assert!(!converted.contains("fixture"));
+    assert!(!converted.contains("fixture-scope"));
+    assert!(converted.contains("AES-256-GCM"));
+    assert!(!directory.path().join("collection.json.bak").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let (decoded, was_encrypted, _) = decode_collection_raw(&path, &converted).unwrap();
+    assert!(was_encrypted);
+    let document: Value = serde_json::from_str(&decoded).unwrap();
     assert_eq!(document["futureField"], persisted["futureField"]);
     assert_eq!(document["apiKey"], persisted["apiKey"]);
     assert_eq!(document["apiKeys"], persisted["apiKeys"]);
@@ -246,7 +275,7 @@ fn save_collection_to_path(
     path: &Path,
     collection: &CodexLocalAccessCollection,
 ) -> Result<(), String> {
-    update_string_atomic(path, |current| {
+    update_collection_json_encrypted(path, |current| {
         let mut next = collection.clone();
         next.gateway_mode = CodexLocalAccessGatewayMode::Native;
         next.native_gateway_default_migrated = true;
@@ -588,8 +617,16 @@ fn collection_disk_snapshot_for_cas(
             ));
         }
     };
+    let disk_hash: [u8; 32] = Sha256::digest(&content).into();
+    let (decoded, _, _) = decode_collection_bytes(&path, &content).map_err(|error| {
+        format!(
+            "解密 API 服务配置 CAS 快照失败: path={}, error={}",
+            path.display(),
+            error
+        )
+    })?;
     let disk_collection =
-        serde_json::from_slice::<CodexLocalAccessCollection>(&content).map_err(|error| {
+        serde_json::from_str::<CodexLocalAccessCollection>(&decoded).map_err(|error| {
             format!(
                 "解析 API 服务配置 CAS 快照失败: path={}, error={}",
                 path.display(),
@@ -599,7 +636,7 @@ fn collection_disk_snapshot_for_cas(
     if collection_content_fingerprint(&disk_collection)? != runtime_fingerprint {
         return Ok(None);
     }
-    Ok(Some((path, Sha256::digest(&content).into())))
+    Ok(Some((path, disk_hash)))
 }
 
 /// Background membership prune. Never writes a stale clone over a newer collection:
@@ -662,7 +699,7 @@ fn run_collection_account_sanitize_once() -> Result<bool, String> {
                 ));
                 false
             } else {
-                let written = write_string_atomic_if_hash_matches(
+                let written = cas_write_collection_json_encrypted(
                     &collection_path,
                     expected_disk_hash,
                     || Ok(next_content),

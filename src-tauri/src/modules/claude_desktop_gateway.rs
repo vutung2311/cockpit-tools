@@ -477,15 +477,38 @@ fn map_request_body(body: &[u8], config: &GatewayConfig) -> Option<Vec<u8>> {
     serde_json::to_vec(&value).ok()
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for idx in 0..max_len {
+        let lhs = a.get(idx).copied().unwrap_or(0);
+        let rhs = b.get(idx).copied().unwrap_or(0);
+        diff |= usize::from(lhs ^ rhs);
+    }
+    diff == 0
+}
+
+fn is_authorized_header(header_name: &str, header_value: &str, local_api_key: &str) -> bool {
+    let expected = local_api_key.trim();
+    if expected.is_empty() {
+        return false;
+    }
+    let name = header_name.to_ascii_lowercase();
+    let value = header_value.trim();
+    (name == "x-api-key" && constant_time_eq(value.as_bytes(), expected.as_bytes()))
+        || (name == "authorization"
+            && value.strip_prefix("Bearer ").is_some_and(|token| {
+                constant_time_eq(token.trim().as_bytes(), expected.as_bytes())
+            }))
+}
+
 fn is_authorized(request: &Request, local_api_key: &str) -> bool {
     request.headers().iter().any(|header| {
-        let name = header.field.as_str().as_str().to_ascii_lowercase();
-        let value = header.value.as_str().trim();
-        (name == "x-api-key" && value == local_api_key)
-            || (name == "authorization"
-                && value
-                    .strip_prefix("Bearer ")
-                    .is_some_and(|token| token.trim() == local_api_key))
+        is_authorized_header(
+            header.field.as_str().as_str(),
+            header.value.as_str(),
+            local_api_key,
+        )
     })
 }
 
@@ -550,4 +573,35 @@ fn empty_response(status: u16) -> Response<Cursor<Vec<u8>>> {
         Some(0),
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_time_eq_handles_matches_mismatches_and_lengths() {
+        assert!(constant_time_eq(b"secret-key", b"secret-key"));
+        assert!(constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"secret-key", b"secret-kex"));
+        assert!(!constant_time_eq(b"secret-key", b"secret"));
+        assert!(!constant_time_eq(b"short", b"longer-secret"));
+    }
+
+    #[test]
+    fn is_authorized_header_enforces_exact_key_and_rejects_empty_key() {
+        assert!(is_authorized_header("x-api-key", "sk-local-123", "sk-local-123"));
+        assert!(is_authorized_header(
+            "Authorization",
+            "Bearer sk-local-123",
+            "sk-local-123"
+        ));
+        assert!(!is_authorized_header("x-api-key", "sk-wrong", "sk-local-123"));
+        assert!(!is_authorized_header(
+            "Authorization",
+            "Bearer sk-local-123",
+            ""
+        ));
+        assert!(!is_authorized_header("x-api-key", "", ""));
+    }
 }

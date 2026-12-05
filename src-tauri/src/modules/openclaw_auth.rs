@@ -136,7 +136,7 @@ fn get_openclaw_auth_profiles_path() -> Result<PathBuf, String> {
 }
 
 fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
-    crate::modules::atomic_write::write_string_atomic(path, content)
+    crate::modules::atomic_write::write_secret_string_atomic(path, content)
         .map_err(|e| format!("写入 auth-profiles.json 失败: {}", e))
 }
 

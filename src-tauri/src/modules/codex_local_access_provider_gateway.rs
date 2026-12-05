@@ -45,19 +45,71 @@ fn provider_gateway_state_path(profile_dir: &Path, account_id: &str) -> Result<P
         .join(CODEX_PROVIDER_GATEWAY_STATE_FILE))
 }
 
+fn load_provider_gateway_profile_state_at(
+    root: &Path,
+    path: &Path,
+) -> Result<Option<ProviderGatewayProfileState>, String> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("读取 Codex provider gateway 状态失败: {}", error)),
+    };
+    let (decoded, _, needs_rewrite) =
+        crate::modules::secure_account_storage::decode_raw_json_at(root, &content)
+            .map_err(|e| format!("解密 Codex provider gateway 状态失败: {}", e))?;
+    let state = serde_json::from_str::<ProviderGatewayProfileState>(&decoded)
+        .map_err(|e| format!("解析 Codex provider gateway 状态失败: {}", e))?;
+    if needs_rewrite {
+        let disk_hash: [u8; 32] = Sha256::digest(content.as_bytes()).into();
+        if let Ok(sealed) = crate::modules::secure_account_storage::serialize_value_at(
+            root,
+            "codex-provider-gateway-state",
+            &state,
+        ) {
+            if let Err(error) =
+                crate::modules::atomic_write::write_secret_string_atomic_if_hash_matches(
+                    path,
+                    disk_hash,
+                    || Ok(sealed),
+                )
+            {
+                logger::log_codex_api_warn(&format!(
+                    "透明升级 Codex provider gateway 状态失败: path={}, error={}",
+                    path.display(),
+                    error
+                ));
+            }
+        }
+    }
+    Ok(Some(state))
+}
+
+fn save_provider_gateway_profile_state_at(
+    root: &Path,
+    path: &Path,
+    state: &ProviderGatewayProfileState,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建 Codex provider gateway 状态目录失败: {}", e))?;
+    }
+    let sealed = crate::modules::secure_account_storage::serialize_value_at(
+        root,
+        "codex-provider-gateway-state",
+        state,
+    )
+    .map_err(|e| format!("加密 Codex provider gateway 状态失败: {}", e))?;
+    write_secret_string_atomic(path, &sealed)
+        .map_err(|e| format!("写入 Codex provider gateway 状态失败: {}", e))
+}
+
 fn load_provider_gateway_profile_state(
     profile_dir: &Path,
     account_id: &str,
 ) -> Result<Option<ProviderGatewayProfileState>, String> {
+    let root = account::get_data_dir()?;
     let path = provider_gateway_state_path(profile_dir, account_id)?;
-    if !path.exists() {
-        return Ok(None);
-    }
-    let content = std::fs::read_to_string(&path)
-        .map_err(|e| format!("读取 Codex provider gateway 状态失败: {}", e))?;
-    serde_json::from_str::<ProviderGatewayProfileState>(&content)
-        .map(Some)
-        .map_err(|e| format!("解析 Codex provider gateway 状态失败: {}", e))
+    load_provider_gateway_profile_state_at(&root, &path)
 }
 
 fn save_provider_gateway_profile_state(
@@ -65,15 +117,9 @@ fn save_provider_gateway_profile_state(
     account_id: &str,
     state: &ProviderGatewayProfileState,
 ) -> Result<(), String> {
+    let root = account::get_data_dir()?;
     let path = provider_gateway_state_path(profile_dir, account_id)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("创建 Codex provider gateway 状态目录失败: {}", e))?;
-    }
-    let content = serde_json::to_string_pretty(state)
-        .map_err(|e| format!("序列化 Codex provider gateway 状态失败: {}", e))?;
-    write_string_atomic(&path, &content)
-        .map_err(|e| format!("写入 Codex provider gateway 状态失败: {}", e))
+    save_provider_gateway_profile_state_at(&root, &path, state)
 }
 
 fn provider_gateway_profile_api_key(
@@ -3557,4 +3603,65 @@ pub fn reload_provider_gateway_for_profile_in_background(
             )),
         }
     });
+}
+
+#[cfg(test)]
+mod provider_gateway_state_crypto_tests {
+    use super::*;
+
+    #[test]
+    fn provider_gateway_state_encrypts_at_rest_and_upgrades_legacy_plaintext() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().join("provider_gateway_sidecars").join("acct-pg-1");
+        let state_path = state_dir.join(CODEX_PROVIDER_GATEWAY_STATE_FILE);
+        let bak_path = state_dir.join("state.json.bak");
+        std::fs::create_dir_all(&state_dir).expect("mkdir state");
+
+        let state = ProviderGatewayProfileState {
+            api_key: "sk-pg-secret-2222".to_string(),
+            port: Some(45123),
+            created_at: 100,
+            updated_at: 200,
+        };
+        std::fs::write(&bak_path, "stale-plaintext-bak").expect("seed stale bak");
+        save_provider_gateway_profile_state_at(dir.path(), &state_path, &state)
+            .expect("save encrypted state");
+        assert!(!bak_path.exists());
+
+        let raw = std::fs::read_to_string(&state_path).expect("read raw");
+        assert!(!raw.contains("sk-pg-secret-2222"));
+        assert!(raw.contains("AES-256-GCM"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&state_path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let loaded = load_provider_gateway_profile_state_at(dir.path(), &state_path)
+            .expect("load state")
+            .expect("present");
+        assert_eq!(loaded.api_key, "sk-pg-secret-2222");
+        assert_eq!(loaded.port, Some(45123));
+
+        // Legacy plaintext state is read and transparently upgraded on disk.
+        let legacy = serde_json::json!({
+            "apiKey": "sk-pg-legacy-3333",
+            "port": 45124,
+            "createdAt": 10,
+            "updatedAt": 20
+        });
+        std::fs::write(
+            &state_path,
+            serde_json::to_string_pretty(&legacy).expect("legacy json"),
+        )
+        .expect("write legacy");
+        let legacy_loaded = load_provider_gateway_profile_state_at(dir.path(), &state_path)
+            .expect("load legacy")
+            .expect("present");
+        assert_eq!(legacy_loaded.api_key, "sk-pg-legacy-3333");
+        let upgraded_raw = std::fs::read_to_string(&state_path).expect("read upgraded");
+        assert!(!upgraded_raw.contains("sk-pg-legacy-3333"));
+        assert!(upgraded_raw.contains("AES-256-GCM"));
+    }
 }

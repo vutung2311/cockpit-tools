@@ -347,7 +347,7 @@ fn commit_chatgpt_plan_member_switch(
         // runtime lock. A disk-first writer changes the CAS hash; a stale
         // whole-snapshot writer is rejected by the service revision guard.
         let committed = runtime_matches
-            && write_string_atomic_if_hash_matches(&path, expected_hash, || Ok(content))?;
+            && cas_write_collection_json_encrypted(&path, expected_hash, || Ok(content))?;
         if committed {
             let mut runtime = gateway_runtime().blocking_lock();
             // A newer field transaction may already have read and published

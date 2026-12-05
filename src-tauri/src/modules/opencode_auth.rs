@@ -76,7 +76,7 @@ pub fn get_opencode_auth_json_path() -> Result<PathBuf, String> {
 }
 
 fn atomic_write(path: &PathBuf, content: &str) -> Result<(), String> {
-    crate::modules::atomic_write::write_string_atomic(path, content)
+    crate::modules::atomic_write::write_secret_string_atomic(path, content)
         .map_err(|e| format!("写入 auth.json 失败: {}", e))
 }
 

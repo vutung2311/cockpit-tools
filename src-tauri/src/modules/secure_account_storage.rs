@@ -10,8 +10,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::account_file_crypto::{
-    decrypt_envelope, lock_account_file_for_write, read_key, read_or_create_key_at, serialize_with_cipher, SecureAccountEnvelope,
-    KEY_FILE, ROTATION_SECONDS,
+    decrypt_envelope, decrypt_envelope_bytes, lock_account_file_for_write, read_key,
+    read_or_create_key_at, serialize_with_cipher, SecureAccountEnvelope, KEY_FILE, ROTATION_SECONDS,
 };
 
 fn key_path() -> Result<PathBuf, String> {
@@ -54,6 +54,65 @@ pub fn serialize_account_file<T: Serialize>(kind: &str, account: &T) -> Result<S
     let plaintext =
         serde_json::to_vec(account).map_err(|e| format!("序列化账号详情失败: {}", e))?;
     serialize_with_cipher(kind, &plaintext, cipher()?)
+}
+
+fn cipher_at(root: &Path, initialize: bool) -> Result<Aes256Gcm, String> {
+    let path = local_vault_key_path(root);
+    let key = if initialize {
+        read_or_create_key_at(&path)?
+    } else {
+        read_key(&path)?
+    };
+    Aes256Gcm::new_from_slice(&key).map_err(|e| format!("初始化账号详情加密失败: {}", e))
+}
+
+pub(crate) fn serialize_value_at<T: Serialize>(
+    root: &Path,
+    kind: &str,
+    value: &T,
+) -> Result<String, String> {
+    let plaintext = serde_json::to_vec(value).map_err(|e| format!("序列化加密存储失败: {}", e))?;
+    serialize_with_cipher(kind, &plaintext, cipher_at(root, true)?)
+}
+
+pub(crate) fn serialize_raw_json_at(
+    root: &Path,
+    kind: &str,
+    json_text: &str,
+) -> Result<String, String> {
+    let trimmed = json_text.strip_prefix('\u{feff}').unwrap_or(json_text);
+    serde_json::from_str::<serde_json::Value>(trimmed)
+        .map_err(|e| format!("校验加密 JSON 内容失败: {}", e))?;
+    serialize_with_cipher(kind, trimmed.as_bytes(), cipher_at(root, true)?)
+}
+
+/// Decodes an encrypted envelope using the key in `root`, or returns legacy plaintext
+/// unchanged alongside `(was_encrypted = false, needs_rewrite = true)`.
+pub(crate) fn decode_raw_json_at(
+    root: &Path,
+    content: &str,
+) -> Result<(String, bool, bool), String> {
+    let trimmed = content.strip_prefix('\u{feff}').unwrap_or(content);
+    if let Ok(envelope) = serde_json::from_str::<SecureAccountEnvelope>(trimmed) {
+        let bytes = decrypt_envelope_bytes(&envelope, cipher_at(root, false)?)?;
+        let text = String::from_utf8(bytes)
+            .map_err(|e| format!("解密内容不是有效的 UTF-8 JSON: {}", e))?;
+        let needs_rotation =
+            chrono::Utc::now().timestamp() - envelope.encrypted_at > ROTATION_SECONDS;
+        return Ok((text, true, needs_rotation));
+    }
+    Ok((trimmed.to_string(), false, true))
+}
+
+pub(crate) fn read_value_with_migration_hint_at<T: DeserializeOwned>(
+    root: &Path,
+    path: &Path,
+) -> Result<(T, bool), String> {
+    let content = fs::read_to_string(path).map_err(|e| format!("读取加密存储失败: {}", e))?;
+    let (decoded, _, needs_rewrite) = decode_raw_json_at(root, &content)?;
+    let value =
+        serde_json::from_str::<T>(&decoded).map_err(|e| format!("解析加密存储失败: {}", e))?;
+    Ok((value, needs_rewrite))
 }
 
 pub(crate) struct LocalVaultCipher([u8; 32]);
@@ -121,15 +180,29 @@ pub(crate) fn write_account_with_switch_time_check<T: Serialize>(
     account: &T,
     validate: impl FnOnce(Option<&serde_json::Value>) -> Result<(), String>,
 ) -> Result<(), String> {
+    let root = crate::modules::account::get_data_dir()?;
+    write_account_with_switch_time_check_at(&root, path, kind, account, validate)
+}
+
+pub(crate) fn write_account_with_switch_time_check_at<T: Serialize>(
+    root: &Path,
+    path: &Path,
+    kind: &str,
+    account: &T,
+    validate: impl FnOnce(Option<&serde_json::Value>) -> Result<(), String>,
+) -> Result<(), String> {
     let _account_lock = lock_account_file_for_write(path)?;
     let mut next = serde_json::to_value(account).map_err(|error| error.to_string())?;
-    crate::modules::atomic_write::update_string_atomic(path, |current| {
+    crate::modules::atomic_write::update_private_string_with_backup_atomic(path, |current| {
+        let mut encrypted_backup = None;
         if let Some(current) = current {
             let current = current.strip_prefix('\u{feff}').unwrap_or(current);
             let envelope: serde_json::Value = serde_json::from_str(current)
                 .map_err(|error| format!("读取账号切号记录失败: {error}"))?;
             let previous = if envelope.get("ciphertext").is_some() {
-                deserialize_encrypted_snapshot::<serde_json::Value>(current)?
+                let parsed: SecureAccountEnvelope = serde_json::from_str(current)
+                    .map_err(|error| format!("Invalid encrypted account snapshot: {error}"))?;
+                decrypt_envelope(&parsed, cipher_at(root, false)?)?
             } else {
                 envelope
             };
@@ -141,10 +214,11 @@ pub(crate) fn write_account_with_switch_time_check<T: Serialize>(
                     next["last_switched_at"] = timestamp.into();
                 }
             }
+            encrypted_backup = Some(serialize_value_at(root, kind, &previous)?);
         } else {
             validate(None)?;
         }
-        serialize_account_file(kind, &next)
+        Ok((encrypted_backup, serialize_value_at(root, kind, &next)?))
     })
 }
 
@@ -267,4 +341,68 @@ fn deserialize_account_file_with_cipher<T: DeserializeOwned>(
     let value = crate::modules::atomic_write::parse_json_with_auto_restore::<T>(path, content)
         .map_err(|e| format!("解析账号详情失败: {}", e))?;
     Ok((value, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_account_with_switch_time_check_encrypts_main_and_bak_with_0600() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("accounts").join("acct-1.json");
+        let bak_path = dir.path().join("accounts").join("acct-1.json.bak");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+
+        let v1 = serde_json::json!({
+            "id": "acct-1",
+            "api_key": "sk-first-secret-111",
+            "last_switched_at": 200
+        });
+        write_account_with_switch_time_check_at(dir.path(), &path, "test-account", &v1, |prev| {
+            assert!(prev.is_none());
+            Ok(())
+        })
+        .expect("first write");
+
+        let v2 = serde_json::json!({
+            "id": "acct-1",
+            "api_key": "sk-second-secret-222",
+            "last_switched_at": 150
+        });
+        write_account_with_switch_time_check_at(dir.path(), &path, "test-account", &v2, |prev| {
+            assert_eq!(
+                prev.and_then(|item| item.get("api_key")).and_then(serde_json::Value::as_str),
+                Some("sk-first-secret-111")
+            );
+            Ok(())
+        })
+        .expect("second write");
+
+        let main_raw = std::fs::read_to_string(&path).expect("read main");
+        let bak_raw = std::fs::read_to_string(&bak_path).expect("read bak");
+        assert!(!main_raw.contains("sk-second-secret-222"));
+        assert!(!bak_raw.contains("sk-first-secret-111"));
+        assert!(main_raw.contains("AES-256-GCM"));
+        assert!(bak_raw.contains("AES-256-GCM"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).expect("meta").permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&bak_path).expect("bak meta").permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let main_dec: serde_json::Value = read_at(dir.path(), &path).expect("decrypt main");
+        let bak_dec: serde_json::Value = read_at(dir.path(), &bak_path).expect("decrypt bak");
+        assert_eq!(main_dec["api_key"], "sk-second-secret-222");
+        assert_eq!(main_dec["last_switched_at"], 200);
+        assert_eq!(bak_dec["api_key"], "sk-first-secret-111");
+    }
 }

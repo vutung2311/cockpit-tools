@@ -937,7 +937,7 @@ fn write_json_map(path: &Path, values: Map<String, Value>, label: &str) -> Resul
         .map_err(|error| format!("创建 ZCode {} 目录失败: {}", label, error))?;
     let content = serde_json::to_string_pretty(&Value::Object(values))
         .map_err(|error| format!("序列化 ZCode {} 失败: {}", label, error))?;
-    atomic_write::write_string_atomic(path, &content)
+    atomic_write::write_secret_string_atomic(path, &content)
         .map_err(|error| format!("写入 ZCode {} 失败: {}", label, error))
 }
 

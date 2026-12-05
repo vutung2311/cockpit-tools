@@ -118,15 +118,17 @@ pub fn replace_account_references_after_key_edit(old_id: &str, new_id: &str) -> 
             }
             Err(error) => return Err(format!("读取账号池引用失败: {}", error)),
         };
-        let mut collection: CodexLocalAccessCollection = serde_json::from_slice(&bytes)
+        let hash = <Sha256 as sha2::Digest>::digest(&bytes).into();
+        let (decoded, _, _) = decode_collection_bytes(&path, &bytes)
+            .map_err(|error| format!("解密账号池引用失败: {}", error))?;
+        let mut collection: CodexLocalAccessCollection = serde_json::from_str(&decoded)
             .map_err(|error| format!("解析账号池引用失败: {}", error))?;
         if !replace_collection_account_references(&mut collection, old_id, new_id) {
             persisted = true;
             break;
         }
         collection.updated_at = now_ms();
-        let hash = <Sha256 as sha2::Digest>::digest(&bytes).into();
-        if write_string_atomic_if_hash_matches(&path, hash, || {
+        if cas_write_collection_json_encrypted(&path, hash, || {
             serde_json::to_string_pretty(&collection).map_err(|error| error.to_string())
         })? {
             persisted = true;

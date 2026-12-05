@@ -1679,7 +1679,7 @@ fn write_local_auth_token_file(account: &KiroAccount) -> Result<(), String> {
             .parent()
             .ok_or_else(|| "Kiro 授权缓存目录无效".to_string())?
             .join(format!("{}.json", client_id_hash));
-        crate::modules::atomic_write::write_string_atomic(
+        crate::modules::atomic_write::write_secret_string_atomic(
             &registration_path,
             &registration_content,
         )
@@ -1692,7 +1692,7 @@ fn write_local_auth_token_file(account: &KiroAccount) -> Result<(), String> {
         })?;
     }
 
-    crate::modules::atomic_write::write_string_atomic(&token_path, &content)
+    crate::modules::atomic_write::write_secret_string_atomic(&token_path, &content)
         .map_err(|e| format!("写入本地 token 文件失败({}): {}", token_path.display(), e))
 }
 

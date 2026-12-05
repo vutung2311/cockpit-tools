@@ -344,7 +344,7 @@ pub async fn discover(base: &str, key: &str, force: bool) -> Result<Option<Conne
                     std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
                 }
                 let text = serde_json::to_string(&value).map_err(|error| error.to_string())?;
-                super::atomic_write::write_string_atomic(&path, &text)?;
+                super::atomic_write::write_secret_string_atomic(&path, &text)?;
             }
             Ok::<_, String>(())
         })

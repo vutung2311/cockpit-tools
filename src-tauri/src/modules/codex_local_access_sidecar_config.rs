@@ -789,7 +789,8 @@ fn write_sidecar_api_key_priority_state_in_dir(
 ) -> Result<(), String> {
     let content = serde_json::to_string_pretty(&sidecar_api_key_priority_state_values(collection))
         .map_err(|error| format!("序列化 sidecar API Key 置顶状态失败: {}", error))?;
-    write_string_atomic_if_changed(&sidecar_api_key_priority_path(base_dir), &content).map(|_| ())
+    write_secret_string_atomic_if_changed(&sidecar_api_key_priority_path(base_dir), &content)
+        .map(|_| ())
 }
 
 fn api_key_inherits_account_pool(api_key: &CodexLocalAccessApiKey) -> bool {
@@ -1825,12 +1826,11 @@ fn lookup_codex_model_provider_base_url_in_dir(
     provider_id: Option<&str>,
     provider_name: Option<&str>,
 ) -> Option<String> {
-    let path = data_dir.join("codex_model_providers.json");
-    if !path.exists() {
-        return None;
-    }
-    let raw = std::fs::read_to_string(path).ok()?;
-    let items = serde_json::from_str::<Value>(&raw).ok()?;
+    let items =
+        crate::modules::codex_model_provider_store::read_codex_model_providers_readonly_in_dir::<
+            Value,
+        >(data_dir)
+        .ok()??;
     let arr = items.as_array()?;
     let id = provider_id.map(str::trim).filter(|value| !value.is_empty());
     let name = provider_name
@@ -2937,7 +2937,7 @@ fn prepare_sidecar_launch_config_in_dir_sync(
         &manifest_content,
         &account_proxy_fingerprints,
     );
-    write_string_atomic_if_changed(&config_path, &config_content)?;
+    write_secret_string_atomic_if_changed(&config_path, &config_content)?;
     write_secret_string_atomic_if_changed(&manifest_path, &manifest_content)?;
     write_sidecar_api_key_priority_state_in_dir(collection, &base_dir)?;
     write_sidecar_quota_reserve_state_in_dir(collection, &base_dir)?;

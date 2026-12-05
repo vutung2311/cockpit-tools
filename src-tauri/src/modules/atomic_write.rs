@@ -308,6 +308,25 @@ fn remove_secret_backup(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn enforce_secret_permissions(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(path)
+        .map_err(|e| format_io_error("读取私有文件权限", path, &e))?
+        .permissions()
+        .mode();
+    if mode & 0o777 != 0o600 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format_io_error("收紧私有文件权限", path, &e))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn enforce_secret_permissions(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
 fn write_secret_string_atomic_internal(path: &Path, content: &str) -> Result<(), String> {
     remove_secret_backup(path)?;
     write_private_string_atomic_internal(path, content)
@@ -369,6 +388,38 @@ where
     write_string_atomic_internal(path, &content, true)
 }
 
+/// Atomically replace a private file (`0600` on Unix) without deleting `<path>.bak`.
+#[allow(dead_code)]
+pub(crate) fn write_private_string_atomic(path: &Path, content: &str) -> Result<(), String> {
+    let lock = path_write_lock(path)?;
+    let _guard = lock.lock().map_err(|_| "文件写入锁已损坏".to_string())?;
+    write_private_string_atomic_internal(path, content)
+}
+
+/// Read, update, and atomically write both `path` and its private `<path>.bak`
+/// with `0600` permissions under the per-path write lock.
+pub(crate) fn update_private_string_with_backup_atomic<F>(
+    path: &Path,
+    build_contents: F,
+) -> Result<(), String>
+where
+    F: FnOnce(Option<&str>) -> Result<(Option<String>, String), String>,
+{
+    let lock = path_write_lock(path)?;
+    let _guard = lock.lock().map_err(|_| "文件写入锁已损坏".to_string())?;
+    let current = match fs::read_to_string(path) {
+        Ok(content) => Some(content),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format_io_error("读取待更新私有文件", path, &error)),
+    };
+    let (backup_content, next_content) = build_contents(current.as_deref())?;
+    if let Some(backup) = backup_content {
+        let backup_path = build_backup_path(path)?;
+        write_private_string_atomic_internal(&backup_path, &backup)?;
+    }
+    write_private_string_atomic_internal(path, &next_content)
+}
+
 /// Atomically replace credential material without creating a plaintext .bak file.
 pub fn write_secret_string_atomic(path: &Path, content: &str) -> Result<(), String> {
     let lock = path_write_lock(path)?;
@@ -376,12 +427,37 @@ pub fn write_secret_string_atomic(path: &Path, content: &str) -> Result<(), Stri
     write_secret_string_atomic_internal(path, content)
 }
 
+/// Read, merge and replace a secret file under the per-path write lock with `0600`
+/// permissions and without leaving a plaintext `.bak` file.
+pub(crate) fn update_secret_string_atomic<F>(path: &Path, build_content: F) -> Result<(), String>
+where
+    F: FnOnce(Option<&str>) -> Result<String, String>,
+{
+    let lock = path_write_lock(path)?;
+    let _guard = lock.lock().map_err(|_| "文件写入锁已损坏".to_string())?;
+    remove_secret_backup(path)?;
+    let current = match fs::read_to_string(path) {
+        Ok(content) => Some(content),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format_io_error("读取待更新私有文件", path, &error)),
+    };
+    let content = build_content(current.as_deref())?;
+    if current.as_deref() == Some(content.as_str()) {
+        enforce_secret_permissions(path)?;
+        return Ok(());
+    }
+    write_secret_string_atomic_internal(path, &content)
+}
+
 pub fn write_secret_string_atomic_if_changed(path: &Path, content: &str) -> Result<bool, String> {
     let lock = path_write_lock(path)?;
     let _guard = lock.lock().map_err(|_| "文件写入锁已损坏".to_string())?;
     remove_secret_backup(path)?;
     match fs::read_to_string(path) {
-        Ok(existing) if existing == content => return Ok(false),
+        Ok(existing) if existing == content => {
+            enforce_secret_permissions(path)?;
+            return Ok(false);
+        }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format_io_error("读取私有文件", path, &error)),
@@ -431,6 +507,7 @@ where
             return Ok(false);
         }
         fs::rename(&temp, path).map_err(|error| format_io_error("替换私有文件", path, &error))?;
+        remove_secret_backup(path)?;
         Ok(true)
     })();
     if !matches!(result, Ok(true)) {
@@ -653,6 +730,100 @@ pub fn parse_json_with_auto_restore<T: DeserializeOwned>(
                 });
             }
             Err(original_err)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_secret_string_atomic_tightens_permissions_and_removes_stale_bak() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("secret.json");
+        let bak_path = dir.path().join("secret.json.bak");
+        std::fs::write(&path, "{\"token\":\"same\"}").expect("seed secret");
+        std::fs::write(&bak_path, "stale-plaintext-bak").expect("seed bak");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+        }
+
+        // No-op update still removes stale .bak and tightens permissions to 0o600.
+        update_secret_string_atomic(&path, |current| {
+            Ok(current.expect("existing").to_string())
+        })
+        .expect("noop secret update");
+
+        assert!(!bak_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn write_secret_string_atomic_if_changed_and_cas_enforce_0600_no_bak() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cred.json");
+        let bak_path = dir.path().join("cred.json.bak");
+
+        assert!(write_secret_string_atomic_if_changed(&path, "{\"k\":\"v1\"}").expect("init"));
+        std::fs::write(&bak_path, "stale-bak").expect("seed stale bak");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+        }
+
+        assert!(!write_secret_string_atomic_if_changed(&path, "{\"k\":\"v1\"}").expect("noop"));
+        assert!(!bak_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        std::fs::write(&bak_path, "stale-bak-2").expect("seed stale bak 2");
+        let hash: [u8; 32] = Sha256::digest(b"{\"k\":\"v1\"}").into();
+        let written =
+            write_secret_string_atomic_if_hash_matches(&path, hash, || Ok("{\"k\":\"v2\"}".into()))
+                .expect("cas write");
+        assert!(written);
+        assert!(!bak_path.exists());
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "{\"k\":\"v2\"}");
+    }
+
+    #[test]
+    fn update_private_string_with_backup_atomic_writes_0600_main_and_bak() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("acct.json");
+        let bak_path = dir.path().join("acct.json.bak");
+
+        update_private_string_with_backup_atomic(&path, |current| {
+            assert!(current.is_none());
+            Ok((Some("enc-bak-1".to_string()), "enc-main-1".to_string()))
+        })
+        .expect("private update with backup");
+
+        assert_eq!(std::fs::read_to_string(&bak_path).expect("read bak"), "enc-bak-1");
+        assert_eq!(std::fs::read_to_string(&path).expect("read main"), "enc-main-1");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(&bak_path).expect("bak meta").permissions().mode() & 0o777,
+                0o600
+            );
         }
     }
 }

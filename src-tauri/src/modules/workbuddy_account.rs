@@ -1961,7 +1961,7 @@ fn write_account_to_auth_file(account: &WorkbuddyAccount, auth_file: &Path) -> R
         serde_json::to_string_pretty(&session).map_err(|e| format!("序列化登录信息失败: {}", e))?;
     if let Some(existing) = existing {
         let expected_hash: [u8; 32] = Sha256::digest(&existing).into();
-        let written = crate::modules::atomic_write::write_string_atomic_if_hash_matches(
+        let written = crate::modules::atomic_write::write_secret_string_atomic_if_hash_matches(
             auth_file,
             expected_hash,
             || Ok(content),
@@ -1973,7 +1973,7 @@ fn write_account_to_auth_file(account: &WorkbuddyAccount, auth_file: &Path) -> R
             );
         }
     } else {
-        crate::modules::atomic_write::write_string_atomic(auth_file, &content)
+        crate::modules::atomic_write::write_secret_string_atomic(auth_file, &content)
             .map_err(|e| format!("写入 WorkBuddy 登录信息失败: {}", e))?;
     }
 

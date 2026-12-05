@@ -71,7 +71,7 @@ fn persist_capability_fallback_at_path(
     fallback: Option<CodexLocalAccessCollection>,
 ) -> Result<CodexLocalAccessCollection, String> {
     let mut published = None;
-    update_string_atomic(path, |current| {
+    update_collection_json_encrypted(path, |current| {
         let mut collection = if let Some(current) = current {
             serde_json::from_str::<CodexLocalAccessCollection>(current)
                 .map_err(|_| "CAPABILITY_FALLBACK_STORAGE".to_string())?
