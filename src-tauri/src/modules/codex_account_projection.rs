@@ -1265,6 +1265,17 @@ fn apply_builtin_openai_relay_projection(
     // accounts' routing state cannot coexist. The synced auth.json carries this
     // account's OPENAI_API_KEY, which the built-in provider sends as bearer.
     let _ = doc.remove(CODEX_CONFIG_MODEL_PROVIDER_KEY);
+    let providers_empty = doc
+        .get_mut(CODEX_CONFIG_MODEL_PROVIDERS_KEY)
+        .and_then(|item| item.as_table_mut())
+        .map(|providers| {
+            let _ = providers.remove(CODEX_RUNTIME_MODEL_PROVIDER_ID);
+            providers.is_empty()
+        })
+        .unwrap_or(false);
+    if providers_empty {
+        let _ = doc.remove(CODEX_CONFIG_MODEL_PROVIDERS_KEY);
+    }
     doc[CODEX_CONFIG_OPENAI_BASE_URL_KEY] = value(base_url.as_str());
     migrate_retired_chatgpt_default_in_doc(base_dir, &mut doc);
     let content = crate::modules::codex_config_format::codex_config_doc_to_string(&mut doc);
