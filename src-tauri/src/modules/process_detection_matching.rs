@@ -1356,6 +1356,7 @@ mod windows_antigravity_legacy_process_tests {
                     closed.set(true);
                     Ok(())
                 },
+                |_, _| Ok(()),
                 || initial.clone(),
                 |entries, _| entries.iter().map(|entry| entry.0).collect(),
                 |_| remaining.clone(),

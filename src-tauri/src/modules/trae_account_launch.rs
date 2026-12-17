@@ -224,12 +224,16 @@ fn write_repaired_auth(
     (mut root, expected_hash): (Value, [u8; 32]),
     account: &TraeAccount,
 ) -> Result<bool, String> {
-    crate::modules::atomic_write::write_string_atomic_if_hash_matches(path, expected_hash, || {
-        let root_obj = root.as_object_mut().ok_or("Trae storage.json 格式非法")?;
-        let (key, _, _) = resolve_storage_keys_for_inject(root_obj);
-        write_storage_auth_fields(root_obj, key, account)?;
-        serde_json::to_string_pretty(&root).map_err(|err| err.to_string())
-    })
+    crate::modules::atomic_write::write_secret_string_atomic_if_hash_matches(
+        path,
+        expected_hash,
+        || {
+            let root_obj = root.as_object_mut().ok_or("Trae storage.json 格式非法")?;
+            let (key, _, _) = resolve_storage_keys_for_inject(root_obj);
+            write_storage_auth_fields(root_obj, key, account)?;
+            serde_json::to_string_pretty(&root).map_err(|err| err.to_string())
+        },
+    )
 }
 
 async fn repair_invalid_login(

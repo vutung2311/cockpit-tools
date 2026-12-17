@@ -1059,7 +1059,7 @@ pub(crate) fn write_private_file(path: &Path, content: &str) -> Result<(), Strin
         fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
         restrict_dir(parent);
     }
-    atomic_write::write_string_atomic(path, content)?;
+    atomic_write::write_secret_string_atomic(path, content)?;
     restrict_file(path);
     Ok(())
 }
@@ -1532,5 +1532,29 @@ fn codebuddy_plan_display_is_independent_of_routing_and_international_editions()
     for platform in [PLATFORM_CODEBUDDY, PLATFORM_CODEBUDDY_CN] {
         let view = build_codebuddy_family_view(platform, codebuddy.clone()).unwrap();
         assert_eq!(view.plan_badge, "PRO");
+    }
+}
+
+#[test]
+fn write_private_file_uses_0600_and_removes_stale_bak() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let secret_path = dir.path().join("nested").join("secret.key");
+    let bak_path = dir.path().join("nested").join("secret.key.bak");
+    fs::create_dir_all(secret_path.parent().unwrap()).unwrap();
+    fs::write(&bak_path, "stale-plaintext-secret").unwrap();
+
+    write_private_file(&secret_path, "sk-new-secret-1").unwrap();
+    assert!(!bak_path.exists());
+    assert_eq!(fs::read_to_string(&secret_path).unwrap(), "sk-new-secret-1");
+
+    write_private_file(&secret_path, "sk-new-secret-2").unwrap();
+    assert!(!bak_path.exists());
+    assert_eq!(fs::read_to_string(&secret_path).unwrap(), "sk-new-secret-2");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

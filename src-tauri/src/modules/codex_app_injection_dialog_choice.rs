@@ -67,8 +67,11 @@ impl<'a> Scope<'a> {
         if !choice_available(scope, query.thread_id.as_deref()) {
             return Ok(None);
         }
-        let raw = read_small_file(&data.join("codex_local_access.json"))?
-            .ok_or("missing service configuration")?;
+        let raw = crate::modules::codex_local_access_store::read_collection_json_readonly_bounded(
+            &data.join("codex_local_access.json"),
+            crate::modules::codex_local_access_store::COLLECTION_READONLY_MAX_BYTES,
+        )?
+        .ok_or("missing service configuration")?;
         let config: CodexLocalAccessCollection =
             serde_json::from_str(&raw).map_err(|_| "invalid service configuration")?;
         let Some(members) = injection_choice_members(&config, &scope.key_id) else {

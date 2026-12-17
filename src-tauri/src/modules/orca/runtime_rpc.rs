@@ -420,7 +420,7 @@ where
                 }
             }
             if let Ok(serialized) = serde_json::to_string_pretty(&state_doc) {
-                let _ = atomic_write::write_string_atomic(&state_file, &serialized);
+                let _ = atomic_write::write_secret_string_atomic(&state_file, &serialized);
             }
         }
 
@@ -659,7 +659,7 @@ where
 
     let serialized =
         serde_json::to_string_pretty(&doc).map_err(|e| format!("序列化 Orca 配置文件失败: {e}"))?;
-    atomic_write::write_string_atomic(&data_path, &serialized)?;
+    atomic_write::write_secret_string_atomic(&data_path, &serialized)?;
     Ok(true)
 }
 

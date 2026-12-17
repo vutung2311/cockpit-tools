@@ -81,14 +81,18 @@ require src-tauri/src/modules/codex_local_access_sidecar_config.rs 'write_secret
 require src-tauri/src/modules/codex_account_projection.rs 'write_secret_string_atomic(auth_path' "projected Codex auth.json written 0600 no-bak"
 require src-tauri/src/modules/claude_account_desktop_auth.rs 'write_secret_string_atomic(path, &content)' "Claude Desktop auth config written 0600 no-bak"
 require src-tauri/src/modules/claude_desktop_gateway.rs 'constant_time_eq' "Claude Desktop gateway uses constant-time token comparison"
+require src-tauri/src/modules/t3code_provider_extensions.rs 'atomic_write::write_secret_string_atomic(path, content)' "T3 Code / Orca private secret files written 0600 no-bak"
+require src-tauri/src/modules/orca/runtime_rpc.rs 'write_secret_string_atomic(&state_file' "Orca .claude.json written 0600 no-bak"
+require src-tauri/src/modules/orca/runtime_rpc.rs 'write_secret_string_atomic(&data_path' "Orca orca-data.json written 0600 no-bak"
+require src-tauri/src/modules/trae_account_launch.rs 'write_secret_string_atomic_if_hash_matches' "Trae repaired storage.json auth written 0600 no-bak"
 
 # A guard only helps if nothing goes around it: every command handler must be
-# wrapped in ipc_guard::guard (only lib.rs and frontend_smoke.rs may register one),
-# and no WebSocket accept without the Origin callback (test files excluded).
-handlers="$(grep -rF --include='*.rs' '.invoke_handler(' src-tauri/src | wc -l)"
+# wrapped in ipc_guard::guard (only lib.rs and frontend_smoke.rs may register one
+# outside *_tests.rs), and no WebSocket accept without the Origin callback (test files excluded).
+handlers="$(grep -rlF --include='*.rs' '.invoke_handler(' src-tauri/src | grep -v '_tests\.rs$' | xargs -r grep -F '.invoke_handler(' | wc -l)"
 unguarded_handlers="$(grep -rnF --include='*.rs' '.invoke_handler(' src-tauri/src | grep -v 'ipc_guard::guard(' || true)"
 if [ "$handlers" -lt 1 ] || [ "$handlers" -gt 2 ] || [ -n "$unguarded_handlers" ]; then
-  echo "FORBIDDEN: expected 1..2 guarded .invoke_handler( in src-tauri/src (got $handlers)" >&2
+  echo "FORBIDDEN: expected 1..2 non-test guarded .invoke_handler( in src-tauri/src (got $handlers)" >&2
   if [ -n "$unguarded_handlers" ]; then
     echo "$unguarded_handlers" >&2
   fi

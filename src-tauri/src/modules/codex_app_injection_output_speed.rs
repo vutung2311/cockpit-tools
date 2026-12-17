@@ -308,7 +308,11 @@ pub(super) fn read_output_speed_with_selection(
 
 fn current_quota(conn: &Connection, scope: &RequestScope, member: &str) -> Option<serde_json::Value> {
     let root = Path::new(conn.path()?).parent()?;
-    let raw = read_small_file(&root.join("codex_local_access.json")).ok()??;
+    let raw = crate::modules::codex_local_access_store::read_collection_json_readonly_bounded(
+        &root.join("codex_local_access.json"),
+        crate::modules::codex_local_access_store::COLLECTION_READONLY_MAX_BYTES,
+    )
+    .ok()??;
     let collection = serde_json::from_str(&raw).ok()?;
     super::codex_local_access::injection_member_quota(root, &collection, &scope.key_id, member)
 }
